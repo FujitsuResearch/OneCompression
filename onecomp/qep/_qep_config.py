@@ -30,6 +30,7 @@ class QEPConfig:
             layers excluded from error propagation. Layers whose names
             contain any of these keywords will be excluded.
             Default is ``["mlp.down_proj"]``.
+        is_distributed (bool): If True, QEP computations are performed in parallel across multiple GPUs.
 
     Examples:
         >>> config = QEPConfig()
@@ -55,3 +56,4 @@ class QEPConfig:
     device: str = None
     exclude_layer_keywords: list[str] = field(default_factory=lambda: ["mlp.down_proj"])
     # TODO: exclude_layer_keywords depends on the architecture and needs to be fixed
+    is_distributed: bool = False

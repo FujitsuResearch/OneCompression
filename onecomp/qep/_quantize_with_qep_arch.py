@@ -21,9 +21,11 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
+import torch.distributed as dist
 from torch import nn
 
 from onecomp.calibration import CalibrationConfig, prepare_calibration_dataset
+from onecomp.distributed import shard_model_input
 from onecomp.model_config import ModelConfig
 from onecomp.qep._qep_config import QEPConfig
 from onecomp.quantizer._quantizer import Quantizer
@@ -197,7 +199,11 @@ def compute_hessian_and_crossterm(
 
     for handler in handlers:
         handler.remove()
-
+        
+    if dist.is_initialized():
+        dist.all_reduce(H, op=dist.ReduceOp.AVG)
+        dist.all_reduce(C, op=dist.ReduceOp.AVG)
+        
     return (H, C, nsamples)
 
 
@@ -362,7 +368,10 @@ def run_quantize_with_qep_arch(
         model=model,
         logger=logger,
     )
-
+    
+    if dist.is_initialized():
+        model_inputs = shard_model_input(model_inputs)
+  
     # Setup the quantizer
     quantizer.setup(model)
 
@@ -617,8 +626,10 @@ def run_quantize_with_qep_arch(
         inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
 
         # Compute MSE between quantized and full-precision block outputs
-        mse = F.mse_loss(inps_q.float(), inps_f.float()).item()
-        logger.info("Block %d MSE: %.6e", block_idx + 1, mse)
+        mse = F.mse_loss(inps_q.float(), inps_f.float()).to(device)
+        if dist.is_initialized():
+            dist.all_reduce(mse, op=dist.ReduceOp.AVG)
+        logger.info("Block %d MSE: %.6e", block_idx + 1, mse.item())
 
         # free memory
         block_q.cpu()

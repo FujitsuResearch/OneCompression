@@ -18,6 +18,7 @@ from .qep import QEPConfig
 from .quantized_model_loader import QuantizedModelLoader
 from .quantizer import *
 from .rotated_model_config import RotatedModelConfig
+from .distributed import *
 from .runner import Runner
 from .utils import *
 

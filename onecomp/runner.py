@@ -36,7 +36,7 @@ from .utils.device import is_mps_device
 from .utils.lora import LORA_ADAPTER_SUBDIR
 from .utils.quant_config import get_quant_param, validate_quantized_model_config
 from .utils.quantization_progress import QuantizationProgressTracker
-
+from .distributed import init_process_group, destroy_process_group
 
 def _get_num_experts(config):
     """Return the number of MoE experts declared in a model config.
@@ -764,8 +764,14 @@ class Runner:
             # Lazy import: load submodule only when needed
             # pylint: disable-next=import-outside-toplevel
             from .qep._quantize_with_qep_arch import run_quantize_with_qep_arch
-
-            run_quantize_with_qep_arch(**kwargs)
+            try:
+                if self.qep_config.is_distributed:
+                    self.logger.info("Initializing distributed process group...")
+                    init_process_group()
+                run_quantize_with_qep_arch(**kwargs)
+            finally:
+                if self.qep_config.is_distributed:
+                    destroy_process_group()
 
     def quantize_with_lpcd(self):
         """Quantize the model with LPCD"""
