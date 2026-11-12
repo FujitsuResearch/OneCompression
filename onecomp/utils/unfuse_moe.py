@@ -545,6 +545,10 @@ def _fuse_gpt_oss_one(
         intermediate_size=inter,
         num_local_experts=num_experts,
         hidden_size=hidden,
+        # Transformers 5.x wraps GptOssExperts.forward and dispatches through
+        # this setting. The reconstructed module uses its original PyTorch
+        # implementation, so select the eager path explicitly.
+        _experts_implementation="eager",
     )
     fused = gpt_oss_cls(config)
 

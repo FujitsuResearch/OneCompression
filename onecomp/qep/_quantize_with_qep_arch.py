@@ -23,9 +23,10 @@ import torch
 import torch.nn.functional as F
 import torch.distributed as dist
 from torch import nn
+from torch.cuda import nvtx
 
 from onecomp.calibration import CalibrationConfig, prepare_calibration_dataset
-from onecomp.distributed import shard_model_input
+from onecomp.distributed import shard_model_input, shard_expert_hessians, sync_quantized_expert
 from onecomp.model_config import ModelConfig
 from onecomp.qep._qep_config import QEPConfig
 from onecomp.quantizer._quantizer import Quantizer
@@ -262,15 +263,23 @@ def _compute_per_module_hessians(
             tmp = x.size(0)
             if tmp == 0:
                 continue
-            hessians[i] *= nsamples[i] / (nsamples[i] + tmp)
+            hessians[i] += x.t() @ x
             nsamples[i] += tmp
-            x_scaled = math.sqrt(2 / nsamples[i]) * x
-            hessians[i] += x_scaled.t() @ x_scaled
-
         dest.clear()
 
     for h in handlers:
         h.remove()
+        
+    if dist.is_initialized():
+        for i in range(len(modules)):
+            dist.all_reduce(hessians[i], op=dist.ReduceOp.SUM)
+            nsamples_tensor = torch.tensor(nsamples[i], device=device, dtype=torch.int64)
+            dist.all_reduce(nsamples_tensor, op=dist.ReduceOp.SUM)
+            nsamples[i] = nsamples_tensor.item()
+            
+    for i in range(len(modules)):
+        if nsamples[i] > 0:
+            hessians[i] *= 2.0 / nsamples[i]
 
     return {
         modules[i]: ((hessians[i], nsamples[i]) if nsamples[i] > 0 else None)
@@ -408,14 +417,21 @@ def run_quantize_with_qep_arch(
             "Processing : %2d-th Transformer Block -------------------------------------------------",
             block_idx + 1,
         )
+        
+        if block_idx == 1:
+            torch.cuda.profiler.start()
+        if block_idx == 2:
+            torch.cuda.profiler.stop()
 
         # Early termination: stop once all target layers are quantized
         if not remaining_targets:
             logger.info("All target layers quantized -- skipping remaining blocks.")
             break
-
+        
+        nvtx.range_push(f"clone layer {block_idx}")
         block_q = block.to(device)
         block_f = copy.deepcopy(block_q)
+        nvtx.range_pop()
 
         groups_q = make_grouped_module(block_q, inps_q, kwargs, device)
 
@@ -460,16 +476,14 @@ def run_quantize_with_qep_arch(
         # below computes their Hessian from the full calibration set instead
         # of skipping them outright.
         captured_experts = set(expert_modules_q)
-        recovered = 0
-        for _, module in block_q.named_modules():
-            if not isinstance(module, nn.Linear) or module in captured_experts:
-                continue
-            name = quantizer.module_to_name.get(module)
-            if name is None or ".experts." not in name:
-                continue
-            expert_modules_q.append(module)
-            captured_experts.add(module)
-            recovered += 1
+        expert_modules_q = [
+            module
+            for _, module in block_q.named_modules()
+            if isinstance(module, nn.Linear)
+            and module in quantizer.module_to_name
+            and ".experts." in quantizer.module_to_name[module]
+        ]
+        recovered = len(set(expert_modules_q) - captured_experts)
         if recovered:
             logger.info(
                 "Recovered %d expert module(s) missed by single-sample "
@@ -486,6 +500,7 @@ def run_quantize_with_qep_arch(
                 ", ".join([quantizer.module_to_name.get(m, "N/A") for m in group_q]),
             )
 
+            nvtx.range_push("computing hessian and cross-term")
             # 3-1. compute hessian and cross-term matrix
             H, delta_hatX, nsamples_arch = compute_hessian_and_crossterm(
                 block_q,
@@ -498,6 +513,7 @@ def run_quantize_with_qep_arch(
                 batch_size,
                 device,
             )
+            nvtx.range_pop()
 
             # 3-2, For each module in the group, perform weight correction and quantization
             for module in group_q:
@@ -524,6 +540,7 @@ def run_quantize_with_qep_arch(
                 )
 
                 # Quantize the weights of the target layer
+                nvtx.range_push(f"quantizing layer {name}")
                 quantizer.quantize_with_qep(
                     module,
                     quant_input_activation=None,
@@ -534,6 +551,7 @@ def run_quantize_with_qep_arch(
                     delta_hatX=layer_delta,
                     nsamples=nsamples_arch if quantizer.flag_nsamples else None,
                 )
+                nvtx.range_pop()
 
                 # Update the weights of the target layer
                 try:
@@ -547,11 +565,11 @@ def run_quantize_with_qep_arch(
                         "Keeping original weights.",
                         name,
                     )
-                remaining_targets.discard(name)
                 if progress is not None:
                     progress.step_complete(f"{name}, no weight correction" if exclude else name)
 
         # 4. Process MoE expert layers with per-module Hessians (no cross-term)
+        nvtx.range_push("process MoE expert layers")
         if expert_modules_q:
             logger.info(
                 "Computing per-expert Hessians for %d MoE expert layers "
@@ -566,9 +584,12 @@ def run_quantize_with_qep_arch(
                 batch_size,
                 device,
             )
+            if dist.is_initialized():
+                expert_modules_q, module_rank = shard_expert_hessians(expert_hessians)
             for module_q in expert_modules_q:
                 name = quantizer.module_to_name[module_q]
                 entry = expert_hessians[module_q]
+                nvtx.range_push(f"process expert layer {name}")
                 if entry is None:
                     fallback_quantizer = _resolve_gptq_for_rtn_fallback(quantizer, module_q)
                     if fallback_quantizer is not None:
@@ -586,9 +607,9 @@ def run_quantize_with_qep_arch(
                             "Expert layer %s received no tokens during calibration; skipping",
                             name,
                         )
-                        remaining_targets.discard(name)
                         if progress is not None:
                             progress.step_complete(f"{name}, skipped: no tokens")
+                        nvtx.range_pop()
                         continue
                 else:
                     H, nsamples_expert = entry
@@ -606,6 +627,8 @@ def run_quantize_with_qep_arch(
                         delta_hatX=None,
                         nsamples=nsamples_expert if quantizer.flag_nsamples else None,
                     )
+                nvtx.range_pop()
+                nvtx.range_push(f"compute dequantized weight for {name}")
                 try:
                     dtype = module_q.weight.data.dtype
                     module_q.weight.data = (
@@ -617,22 +640,34 @@ def run_quantize_with_qep_arch(
                         "Keeping original weights.",
                         name,
                     )
-                remaining_targets.discard(name)
                 if progress is not None:
                     progress.step_complete(name)
-
+                nvtx.range_pop()
+                
+            nvtx.range_push(f"sync quantized expert")
+            if dist.is_initialized():
+                sync_quantized_expert(quantizer, module_rank)
+            nvtx.range_pop()
+        nvtx.range_pop()
+        
         # forward input to the next block
+        nvtx.range_push(f"forward block")
         inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device)
         inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
+        nvtx.range_pop()
 
         # Compute MSE between quantized and full-precision block outputs
+        nvtx.range_push(f"compute mse")
         mse = F.mse_loss(inps_q.float(), inps_f.float()).to(device)
         if dist.is_initialized():
             dist.all_reduce(mse, op=dist.ReduceOp.AVG)
         logger.info("Block %d MSE: %.6e", block_idx + 1, mse.item())
+        nvtx.range_pop()
 
         # free memory
+        nvtx.range_push(f"free memory")
         block_q.cpu()
         empty_cache(device)
+        nvtx.range_pop()
 
     quantizer.execute_post_processing()
