@@ -20,7 +20,6 @@ from logging import getLogger
 from typing import Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from onecomp.calibration import CalibrationConfig, prepare_calibration_dataset
@@ -281,7 +280,7 @@ def _compute_block_mse(
     inps_q: torch.Tensor,
     inps_f: torch.Tensor,
     batch_size: int,
-    device: torch.device,
+    device: torch.device | str,
 ) -> float:
     """Return the mean squared error between quantized and full-precision block outputs.
 
@@ -289,18 +288,20 @@ def _compute_block_mse(
         inps_q (torch.Tensor): Outputs of the quantized block.
         inps_f (torch.Tensor): Outputs of the full-precision block, same shape as ``inps_q``.
         batch_size (int): Number of samples moved to ``device`` at a time.
-        device (torch.device): Device to compute on.
+        device (torch.device | str): Device to compute on.
 
     Returns:
         float: The mean over all elements of the squared difference.
     """
-    # Batch by batch on device: F.mse_loss over the whole CPU tensors would allocate fp32
-    # copies of both and their difference, about six times one activation tensor.
+    # Batch by batch on device: for 16-bit activations, F.mse_loss over the whole CPU tensors
+    # would allocate fp32 copies of both and their difference, about six times one of them.
+    # Not F.mse_loss per batch either: on CUDA it allocates two fp32 buffers of the batch's
+    # size besides its inputs, while squaring a new difference in place needs one.
+    # The subtraction stays out of place because .float() returns fp32 inputs as they are.
     squared_error_sum = 0.0
     for batch_q, batch_f in zip(inps_q.split(batch_size), inps_f.split(batch_size)):
-        squared_error_sum += F.mse_loss(
-            batch_q.to(device).float(), batch_f.to(device).float(), reduction="sum"
-        ).item()
+        diff = batch_q.to(device).float() - batch_f.to(device).float()
+        squared_error_sum += diff.square_().sum().item()
     return squared_error_sum / inps_q.numel()
 
 
