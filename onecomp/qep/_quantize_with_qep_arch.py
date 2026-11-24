@@ -276,6 +276,34 @@ def _compute_per_module_hessians(
     }
 
 
+@torch.no_grad()
+def _compute_block_mse(
+    inps_q: torch.Tensor,
+    inps_f: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+) -> float:
+    """Return the mean squared error between quantized and full-precision block outputs.
+
+    Args:
+        inps_q (torch.Tensor): Outputs of the quantized block.
+        inps_f (torch.Tensor): Outputs of the full-precision block, same shape as ``inps_q``.
+        batch_size (int): Number of samples moved to ``device`` at a time.
+        device (torch.device): Device to compute on.
+
+    Returns:
+        float: The mean over all elements of the squared difference.
+    """
+    # Batch by batch on device: F.mse_loss over the whole CPU tensors would allocate fp32
+    # copies of both and their difference, about six times one activation tensor.
+    squared_error_sum = 0.0
+    for batch_q, batch_f in zip(inps_q.split(batch_size), inps_f.split(batch_size)):
+        squared_error_sum += F.mse_loss(
+            batch_q.to(device).float(), batch_f.to(device).float(), reduction="sum"
+        ).item()
+    return squared_error_sum / inps_q.numel()
+
+
 def _resolve_gptq_for_rtn_fallback(quantizer: Quantizer, module: nn.Module) -> Optional[GPTQ]:
     """Return the GPTQ instance to use for the no-tokens RTN fallback, if any.
 
@@ -634,8 +662,7 @@ def run_quantize_with_qep_arch(
         inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device)
         inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
 
-        # Compute MSE between quantized and full-precision block outputs
-        mse = F.mse_loss(inps_q.float(), inps_f.float()).item()
+        mse = _compute_block_mse(inps_q, inps_f, batch_size, device)
         logger.info("Block %d MSE: %.6e", block_idx + 1, mse)
 
         # free memory
