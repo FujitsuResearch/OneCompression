@@ -1,5 +1,21 @@
 # Change log
 
+## [v1.5.0(WIP)+perf/qep-block-mse-on-device] 2026-11-24
+
+### Enhancement
+
+- Architecture-aware QEP (`QEPConfig(general=False)`, the default) now computes the
+  logged block MSE batch by batch on `QEPConfig.device` instead of over the whole
+  calibration activations in host memory, which allocated three float32 tensors of
+  `num_calibration_samples × max_length × hidden_size` elements at once. The value is
+  still the mean over all elements; it may differ in the last digits. Quantization
+  results are unchanged.
+
+### Tests
+
+- Added a test that the block MSE is the mean over all elements when the last batch is
+  smaller than the others.
+
 ## [Unreleased]
 
 ### Quantization and Calibration
