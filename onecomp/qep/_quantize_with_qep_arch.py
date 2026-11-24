@@ -302,6 +302,8 @@ def _compute_block_mse(
     for batch_q, batch_f in zip(inps_q.split(batch_size), inps_f.split(batch_size)):
         diff = batch_q.to(device).float() - batch_f.to(device).float()
         squared_error_sum += diff.square_().sum().item()
+        # Rebinding diff would free it only after the next batch's tensors are allocated.
+        del diff
     return squared_error_sum / inps_q.numel()
 
 
