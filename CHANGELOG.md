@@ -6,10 +6,10 @@
 
 - Architecture-aware QEP (`QEPConfig(general=False)`, the default) now computes the
   logged block MSE batch by batch on `QEPConfig.device` instead of over the whole
-  calibration activations in host memory, which allocated three float32 tensors of
-  `num_calibration_samples × max_length × hidden_size` elements at once. The value is
-  still the mean over all elements; it may differ in the last digits. Quantization
-  results are unchanged.
+  calibration activations in host memory, which for float16 and bfloat16 models
+  allocated three float32 tensors of `num_calibration_samples × max_length × hidden_size`
+  elements at once. The value is still the mean over all elements; it may differ in the
+  last digits. Quantization results are unchanged.
 
 ### Tests
 
