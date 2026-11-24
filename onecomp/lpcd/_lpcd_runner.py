@@ -209,8 +209,8 @@ def run_quantize_with_lpcd(
                     )
 
         # forward input to the next block
-        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device)
-        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
+        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device, inplace=True)
+        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device, inplace=True)
 
         # DEBUG:Compute MSE between quantized and full-precision outputs
         mse = compute_mse(block_q, block_f, inps_q, inps_f, batch_size, device, kwargs)

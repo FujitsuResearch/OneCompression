@@ -662,8 +662,8 @@ def run_quantize_with_qep_arch(
                     progress.step_complete(name)
 
         # forward input to the next block
-        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device)
-        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
+        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device, inplace=True)
+        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device, inplace=True)
 
         mse = _compute_block_mse(inps_q, inps_f, batch_size, device)
         logger.info("Block %d MSE: %.6e", block_idx + 1, mse)

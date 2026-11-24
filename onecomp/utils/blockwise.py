@@ -505,6 +505,8 @@ def forward_input(
     kwargs: dict[str, torch.Tensor],
     batch_size: int,
     device: torch.device,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Forward the input through the block
 
@@ -514,6 +516,19 @@ def forward_input(
         kwargs (dict[str, torch.Tensor]): other keyword arguments for the block forward
         batch_size (int): Batch size for forwarding
         device (torch.device): Device to move the input
+        inplace (bool): If True, write each batch's output over that batch of ``inps``
+            and return ``inps`` instead of allocating a new tensor. The outputs go to a
+            new CPU tensor as with False if ``inps`` is not contiguous or is an inference
+            tensor outside inference mode, and from the first batch whose output differs
+            from its input in dtype or shape or shares the storage of ``inps``. ``inps``
+            is overwritten in part or in full, so do not use it after the call. Pass True
+            only if no output overlaps ``inps`` in memory without sharing its storage (as
+            tensors that ``torch.frombuffer`` makes over one buffer can), nothing reads a
+            batch of ``inps`` through another reference after that batch is written, such
+            as a view the block keeps or stores as shared key and value states, and
+            running a later batch does not change the output returned for an earlier one,
+            as it does when the block writes every output into one buffer; otherwise the
+            result can differ from False.
 
     Returns:
         torch.Tensor: The output of the block
@@ -524,13 +539,35 @@ def forward_input(
     shared_kv_chunks = {}
     self_attn = getattr(block, "self_attn", None)
     stores_shared_kv = getattr(self_attn, "store_full_length_kv", False)
+    # Only a contiguous inps is overwritten: in an expanded view, for example, samples share
+    # memory, so writing one batch's output would change the input of a later batch. Nor is
+    # an inference tensor outside inference mode, where torch refuses in-place updates of it.
+    inplace = (
+        inplace
+        and inps.is_contiguous()
+        and (torch.is_inference_mode_enabled() or not inps.is_inference())
+    )
     for inp in inps.split(batch_size):
         bs = inp.shape[0]
         batch_kwargs = expand_kwargs_batch(kwargs, bs)
         batch_kwargs = prepare_block_kwargs(batch_kwargs, block, pli, offset, bs, device)
         out = block(inp.to(device), **batch_kwargs)
         out = out[0] if isinstance(out, tuple) else out
-        next_inps.append(out.cpu())
+        # copy_ would cast or broadcast silently, changing the next block's input, and fails
+        # on an output that partly overlaps its input, so switch to a new tensor instead,
+        # starting from the outputs already written.
+        if inplace and (
+            out.dtype != inps.dtype
+            or out.shape != inp.shape
+            or out.untyped_storage().data_ptr() == inps.untyped_storage().data_ptr()
+        ):
+            inplace = False
+            if offset:
+                next_inps.append(inps[:offset].cpu())
+        if inplace:
+            inp.copy_(out)
+        else:
+            next_inps.append(out.cpu())
         if stores_shared_kv:
             for key, value in batch_kwargs[_SHARED_KV_STATES_KEY].items():
                 shared_kv_chunks.setdefault(key, []).append(
@@ -552,7 +589,7 @@ def forward_input(
                 )
             else:
                 shared_kv_states[key] = torch.cat(chunks, dim=0)
-    return torch.cat(next_inps)
+    return inps if inplace else torch.cat(next_inps)
 
 
 def backward_input(
