@@ -1,5 +1,36 @@
 # Change log
 
+## [v1.5.0(WIP)+perf/forward-input-inplace] 2026-11-24
+
+### Enhancement
+
+- Architecture-aware QEP and LPCD now write block outputs over the block inputs instead
+  of concatenating them into new tensors, and the first block's input is no longer kept
+  to the end, so the calibration activations take two tensors of
+  `num_calibration_samples × max_length × hidden_size` elements instead of up to five
+  at a time. If a block returns another dtype or shape than its input, or a view of
+  its input, its outputs still go to new tensors and the first block's input stays
+  referenced, so a third tensor stays from that block on. Quantization results are
+  unchanged.
+- `onecomp.utils.forward_input` accepts a keyword-only `inplace` argument (default
+  `False`) that writes each batch's output over the input tensor and returns it. If the
+  input tensor is not contiguous or is an inference tensor outside inference mode, or a
+  batch's output differs from its input in dtype or shape or shares the storage of the
+  input tensor, it switches to a new tensor as the default does. Pass `inplace=True`
+  only if no output overlaps the input tensor in memory without sharing its storage,
+  nothing reads a batch of the input through another reference after that batch is
+  written, such as a view that the block keeps or stores as shared key and value states,
+  and running a later batch does not change the output returned for an earlier one, as
+  it does when the block writes every output into one buffer.
+
+### Tests
+
+- Added tests that compare `forward_input` with `inplace=True` against the default path,
+  including a last batch with another dtype or shape, inputs on the GPU, inference
+  tensors, inputs whose samples share memory and blocks that return their input or a
+  view of it, and for every block of small models of the supported architectures on the
+  CPU and on CUDA.
+
 ## [v1.5.0(WIP)+perf/qep-block-mse-on-device] 2026-11-24
 
 ### Enhancement
