@@ -544,8 +544,8 @@ def forward_input(
     # Only a contiguous inps is overwritten: in an expanded view, for example, samples share
     # memory, so writing one batch's output would change the input of a later batch. Nor is
     # an inference tensor outside inference mode, where torch refuses in-place updates of it,
-    # a quantized one, whose copy_ keeps its own scale and zero point instead of the output's,
-    # or one that requires grad, which the default path would not return.
+    # a quantized one, as copy_ into a batch view does not update the scale and zero point
+    # of inps itself, or one that requires grad, which the default path would not return.
     inplace = (
         inplace
         and inps.layout == torch.strided
