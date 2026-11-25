@@ -1,5 +1,29 @@
 # Change log
 
+## [v1.5.0(WIP)+perf/release-processed-blocks] 2026-11-25
+
+### Enhancement
+
+- Architecture-aware QEP and LPCD now release processed transformer blocks instead of
+  copying them back to the CPU, which used to rebuild the whole model in host memory
+  even when its weights were memory-mapped from the checkpoint. Weights that load as
+  memory-mapped views of the checkpoint and are not rebuilt afterwards (this needs a
+  `ModelConfig.dtype` that matches the dtype stored in the checkpoint) now stay
+  memory-mapped; converted weights and weights rebuilt on or after loading, such as
+  fused, dequantized or split MoE experts, are freed block by block. Models whose
+  transformer blocks share parameters or buffers still copy processed blocks back to
+  the CPU. Quantization results are unchanged.
+- With architecture-aware QEP and LPCD, processed transformer blocks may be on the meta
+  device when `Quantizer.execute_post_processing()` is called, so post-processing in a
+  custom quantizer cannot rely on reading their weights. The built-in quantizers do not
+  read them.
+
+### Tests
+
+- Added tests that check architecture-aware QEP and LPCD release processed blocks, or
+  copy them back when blocks share a submodule. The MoE RTN-fallback test now checks the
+  applied weight in the block's last forward pass before the block is released.
+
 ## [v1.5.0(WIP)+perf/forward-input-inplace] 2026-11-24
 
 ### Enhancement
