@@ -374,10 +374,11 @@ def run_quantize_with_qep_arch(
     activation capture can be performed once per block instead of once
     per layer.
 
-    Transformer blocks of the loaded model are released to the meta device once
-    processed, so the model cannot be used after this call. If blocks share
-    parameters or buffers, processed blocks are copied back to the CPU instead,
-    and so is each block that holds PyTorch quantized tensors.
+    Processed transformer blocks of the loaded model are released to the meta
+    device, except that every processed block is copied back to the CPU if blocks
+    share parameters or buffers, and so is each block that holds PyTorch
+    quantized tensors. A caller that holds the model finds the released blocks on
+    the meta device after this call.
 
     Args:
         model_config (ModelConfig): Model configuration for loading the model
@@ -685,10 +686,10 @@ def run_quantize_with_qep_arch(
         logger.info("Block %d MSE: %.6e", block_idx + 1, mse)
 
         # Look for quantized tensors before moving to meta instead of catching the error: when
-        # .to("meta") fails on one, the other tensors of the block are already on meta.
+        # .to("meta") fails on one, part of the block may already be on meta.
         if should_release_processed_blocks and not block_holds_quantized_tensors(block_q):
-            # Release rather than block_q.cpu(): host copies of every processed block would
-            # add up to the whole model.
+            # Release rather than block_q.cpu(): host copies of the processed blocks would
+            # pile up in host memory until the end of the run.
             block_q.to("meta")
         else:
             block_q.cpu()
