@@ -1,5 +1,6 @@
-"""Tiny randomly initialized Llama and the stand-ins that run block-wise
-quantization on it without downloads (model config and calibration inputs).
+"""Tiny randomly initialized Llama, the stand-ins that run block-wise quantization
+on it without downloads (model config and calibration inputs), and a probe of when
+its first block is released.
 
 Copyright 2025-2026 Fujitsu Ltd.
 """
@@ -45,3 +46,27 @@ def make_random_calibration_inputs(**_kwargs: object) -> dict[str, torch.Tensor]
 def make_fake_model_config(model: torch.nn.Module) -> SimpleNamespace:
     """Stand-in for ``ModelConfig`` whose ``load_model`` returns ``model`` itself."""
     return SimpleNamespace(load_model=lambda device_map=None: model, load_tokenizer=lambda: None)
+
+
+def record_first_block_on_meta_when_second_block_runs(layers: torch.nn.ModuleList) -> list[bool]:
+    """Record whether the first block is on meta when the second block first runs.
+
+    Args:
+        layers (torch.nn.ModuleList): Transformer blocks, at least two.
+
+    Returns:
+        list[bool]: Empty until ``layers[1]`` first runs, then one entry that is True if
+        every parameter and buffer of ``layers[0]`` was on the meta device at that moment.
+    """
+    first_block_on_meta: list[bool] = []
+
+    def record_first_block_state(module: torch.nn.Module, _args: object) -> None:
+        # Block-wise quantization also runs a deepcopy of each block as the full-precision
+        # reference, and the copy carries this hook too.
+        if module is layers[1] and not first_block_on_meta:
+            first_block_on_meta.append(
+                all(t.is_meta for t in [*layers[0].parameters(), *layers[0].buffers()])
+            )
+
+    layers[1].register_forward_pre_hook(record_first_block_state)
+    return first_block_on_meta

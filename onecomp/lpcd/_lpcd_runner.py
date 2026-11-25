@@ -24,6 +24,7 @@ from onecomp.quantizer._quantizer import Quantizer
 
 from ..qep._quantize_with_qep_arch import compute_hessian_and_crossterm, make_grouped_module
 from ..utils.blockwise import (
+    block_holds_quantized_tensors,
     blocks_share_tensors,
     forward_input,
     get_blocks_and_inputs,
@@ -47,7 +48,8 @@ def run_quantize_with_lpcd(
 
     Transformer blocks of the loaded model are released to the meta device once
     processed, so the model cannot be used after this call. If blocks share
-    parameters or buffers, processed blocks are copied back to the CPU instead.
+    parameters or buffers, processed blocks are copied back to the CPU instead,
+    and so is each block that holds PyTorch quantized tensors.
 
     Args:
         model_config (ModelConfig): Model configuration
@@ -234,7 +236,9 @@ def run_quantize_with_lpcd(
         mse = compute_mse(block_q, block_f, inps_q, inps_f, batch_size, device, kwargs)
         logger.info(f"[INFO] Layer {block_idx + 1} MSE: {mse:.6e}")
 
-        if should_release_processed_blocks:
+        # Look for quantized tensors before moving to meta instead of catching the error: when
+        # .to("meta") fails on one, the other tensors of the block are already on meta.
+        if should_release_processed_blocks and not block_holds_quantized_tensors(block_q):
             # Release rather than block_q.cpu(): host copies of every processed block would
             # add up to the whole model.
             block_q.to("meta")

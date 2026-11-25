@@ -304,6 +304,22 @@ def blocks_share_tensors(blocks: nn.ModuleList) -> bool:
     return False
 
 
+def block_holds_quantized_tensors(block: nn.Module) -> bool:
+    """Return whether a parameter or buffer of the block is a PyTorch quantized tensor.
+
+    Such tensors cannot be moved to the meta device: PyTorch 2.11 has no QuantizedMeta
+    kernel for ``aten::empty_quantized``.
+
+    Args:
+        block (nn.Module): Transformer block.
+
+    Returns:
+        bool: True if a parameter or buffer has ``is_quantized`` set, for example one made
+        with ``torch.quantize_per_tensor``.
+    """
+    return any(tensor.is_quantized for tensor in (*block.parameters(), *block.buffers()))
+
+
 def _create_linear_attention_mask(
     config,
     inputs_embeds,

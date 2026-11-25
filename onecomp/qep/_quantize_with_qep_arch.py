@@ -31,6 +31,7 @@ from onecomp.quantizer.gptq._gptq import GPTQ, GPTQResult
 from onecomp.quantizer.rtn.rtn_impl import run_rtn
 from onecomp.utils.blockwise import (
     _PER_LAYER_INPUTS_KEY,
+    block_holds_quantized_tensors,
     blocks_share_tensors,
     expand_kwargs_batch,
     forward_input,
@@ -375,7 +376,8 @@ def run_quantize_with_qep_arch(
 
     Transformer blocks of the loaded model are released to the meta device once
     processed, so the model cannot be used after this call. If blocks share
-    parameters or buffers, processed blocks are copied back to the CPU instead.
+    parameters or buffers, processed blocks are copied back to the CPU instead,
+    and so is each block that holds PyTorch quantized tensors.
 
     Args:
         model_config (ModelConfig): Model configuration for loading the model
@@ -682,7 +684,9 @@ def run_quantize_with_qep_arch(
         mse = _compute_block_mse(inps_q, inps_f, batch_size, device)
         logger.info("Block %d MSE: %.6e", block_idx + 1, mse)
 
-        if should_release_processed_blocks:
+        # Look for quantized tensors before moving to meta instead of catching the error: when
+        # .to("meta") fails on one, the other tensors of the block are already on meta.
+        if should_release_processed_blocks and not block_holds_quantized_tensors(block_q):
             # Release rather than block_q.cpu(): host copies of every processed block would
             # add up to the whole model.
             block_q.to("meta")

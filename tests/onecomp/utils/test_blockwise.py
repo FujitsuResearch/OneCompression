@@ -23,6 +23,7 @@ from onecomp.utils.blockwise import (
     _compute_per_type_attention_masks,
     _create_linear_attention_mask,
     _get_block_layer_type,
+    block_holds_quantized_tensors,
     blocks_share_tensors,
     expand_kwargs_batch,
     forward_input,
@@ -814,3 +815,25 @@ def test_blocks_share_tensors_is_true_when_two_blocks_hold_the_same_tensor(share
 def test_blocks_share_tensors_is_false_for_blocks_with_their_own_tensors() -> None:
     """Two blocks of the same class, each with its own tensors, share nothing."""
     assert not blocks_share_tensors(_make_two_blocks_sharing(None))
+
+
+@pytest.mark.parametrize("registered_as", ["buffer", "parameter"])
+def test_block_holds_quantized_tensors_is_true_for_a_quantized_tensor(registered_as: str) -> None:
+    """A qint8 tensor from ``torch.quantize_per_tensor``, registered as a buffer or as a
+    parameter beside float tensors, makes the block hold quantized tensors."""
+    block = _BlockWithBuffer()
+    quantized = torch.quantize_per_tensor(torch.ones(2), 0.1, 0, torch.qint8)
+    if registered_as == "buffer":
+        block.register_buffer("qscale", quantized)
+    else:
+        block.qweight = nn.Parameter(quantized, requires_grad=False)
+
+    assert block_holds_quantized_tensors(block)
+
+
+def test_block_holds_quantized_tensors_is_false_for_integer_and_float_tensors() -> None:
+    """A ``torch.int8`` buffer beside float tensors is not a quantized tensor."""
+    block = _BlockWithBuffer()
+    block.register_buffer("int8_scale", torch.ones(2, dtype=torch.int8))
+
+    assert not block_holds_quantized_tensors(block)

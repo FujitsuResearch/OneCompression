@@ -14,6 +14,7 @@ from tests.onecomp.fixtures.tiny_llama import (
     make_fake_model_config,
     make_random_calibration_inputs,
     make_tiny_llama,
+    record_first_block_on_meta_when_second_block_runs,
 )
 
 
@@ -51,16 +52,7 @@ def test_processed_blocks_are_released_to_meta(monkeypatch: pytest.MonkeyPatch) 
     torch.manual_seed(0)
     model = make_tiny_llama()
     layers = model.model.layers
-    first_block_on_meta = []
-
-    def record_first_block_state(module: torch.nn.Module, _args: object) -> None:
-        # block_f is a deepcopy of the second block and carries this hook too.
-        if module is layers[1] and not first_block_on_meta:
-            first_block_on_meta.append(
-                all(t.is_meta for t in [*layers[0].parameters(), *layers[0].buffers()])
-            )
-
-    layers[1].register_forward_pre_hook(record_first_block_state)
+    first_block_on_meta = record_first_block_on_meta_when_second_block_runs(layers)
     monkeypatch.setattr(
         "onecomp.qep._quantize_with_qep_arch.prepare_calibration_dataset",
         make_random_calibration_inputs,
@@ -101,3 +93,32 @@ def test_processed_blocks_are_copied_back_when_blocks_share_a_submodule(
     )
 
     assert all(t.device.type == "cpu" for t in [*layers.parameters(), *layers.buffers()])
+
+
+def test_only_the_block_with_a_quantized_buffer_is_copied_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On the CPU, QEP keeps the first block, which holds a qint8 buffer, off meta and still
+    releases the second block."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    layers[0].register_buffer(
+        "qscale", torch.quantize_per_tensor(torch.ones(2), 0.1, 0, torch.qint8)
+    )
+    monkeypatch.setattr(
+        "onecomp.qep._quantize_with_qep_arch.prepare_calibration_dataset",
+        make_random_calibration_inputs,
+    )
+
+    run_quantize_with_qep_arch(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=QEPConfig(device="cpu"),
+        calibration_config=None,
+        report_progress=False,
+    )
+
+    assert all(t.device.type == "cpu" for t in [*layers[0].parameters(), *layers[0].buffers()])
+    assert layers[0].qscale.is_quantized
+    assert all(t.is_meta for t in [*layers[1].parameters(), *layers[1].buffers()])
