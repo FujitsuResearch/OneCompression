@@ -285,6 +285,25 @@ def get_blocks_and_inputs(
     return (blocks, inps, kwargs)
 
 
+def blocks_share_tensors(blocks: nn.ModuleList) -> bool:
+    """Return whether a parameter or buffer is registered in more than one block.
+
+    Args:
+        blocks (nn.ModuleList): Transformer blocks.
+
+    Returns:
+        bool: True if the same parameter or buffer object belongs to two or more blocks,
+        for example because the blocks share a submodule.
+    """
+    seen_tensor_ids: set[int] = set()
+    for block in blocks:
+        tensor_ids = {id(tensor) for tensor in (*block.parameters(), *block.buffers())}
+        if not seen_tensor_ids.isdisjoint(tensor_ids):
+            return True
+        seen_tensor_ids |= tensor_ids
+    return False
+
+
 def _create_linear_attention_mask(
     config,
     inputs_embeds,

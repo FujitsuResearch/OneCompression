@@ -23,7 +23,12 @@ from onecomp.qep import QEPConfig
 from onecomp.quantizer._quantizer import Quantizer
 
 from ..qep._quantize_with_qep_arch import compute_hessian_and_crossterm, make_grouped_module
-from ..utils.blockwise import forward_input, get_blocks_and_inputs, move_kwargs_to_device
+from ..utils.blockwise import (
+    blocks_share_tensors,
+    forward_input,
+    get_blocks_and_inputs,
+    move_kwargs_to_device,
+)
 from ._metric import make_lpcd_metrics
 from ._refiner import compute_mse, refiner
 
@@ -37,8 +42,12 @@ def run_quantize_with_lpcd(
     qep_config: QEPConfig | None,
     lpcd_config: LPCDConfig,
     calibration_config: CalibrationConfig,
-):
+) -> None:
     """Run quantization with LPCD.
+
+    Transformer blocks of the loaded model are released to the meta device once
+    processed, so the model cannot be used after this call. If blocks share
+    parameters or buffers, processed blocks are copied back to the CPU instead.
 
     Args:
         model_config (ModelConfig): Model configuration
@@ -77,6 +86,15 @@ def run_quantize_with_lpcd(
 
     inps_f = inps_q.clone()
     kwargs = move_kwargs_to_device(kwargs, device)
+
+    # Copy processed blocks back instead when blocks share tensors: releasing a shared tensor
+    # with its first block would leave the later blocks without data.
+    should_release_processed_blocks = not blocks_share_tensors(blocks)
+    if not should_release_processed_blocks:
+        logger.info(
+            "Transformer blocks share parameters or buffers, so processed blocks are copied "
+            "back to the CPU instead of being released to the meta device."
+        )
 
     logger.info("Quantizing the model using %s", quantizer.name)
 
@@ -215,8 +233,12 @@ def run_quantize_with_lpcd(
         mse = compute_mse(block_q, block_f, inps_q, inps_f, batch_size, device, kwargs)
         logger.info(f"[INFO] Layer {block_idx + 1} MSE: {mse:.6e}")
 
-        # free memory
-        block_q.cpu()
+        if should_release_processed_blocks:
+            # Release rather than block_q.cpu(): host copies of every processed block would
+            # add up to the whole model.
+            block_q.to("meta")
+        else:
+            block_q.cpu()
         torch.cuda.empty_cache()
 
     quantizer.execute_post_processing()

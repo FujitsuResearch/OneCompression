@@ -31,6 +31,7 @@ from onecomp.quantizer.gptq._gptq import GPTQ, GPTQResult
 from onecomp.quantizer.rtn.rtn_impl import run_rtn
 from onecomp.utils.blockwise import (
     _PER_LAYER_INPUTS_KEY,
+    blocks_share_tensors,
     expand_kwargs_batch,
     forward_input,
     get_blocks_and_inputs,
@@ -363,7 +364,7 @@ def run_quantize_with_qep_arch(
     calibration_config: CalibrationConfig,
     *,
     report_progress: bool = True,
-):
+) -> None:
     """Run architecture-aware quantization with QEP.
 
     Exploits model structure to avoid redundant forward passes.
@@ -371,6 +372,10 @@ def run_quantize_with_qep_arch(
     same attention block share the same input activations, so the
     activation capture can be performed once per block instead of once
     per layer.
+
+    Transformer blocks of the loaded model are released to the meta device once
+    processed, so the model cannot be used after this call. If blocks share
+    parameters or buffers, processed blocks are copied back to the CPU instead.
 
     Args:
         model_config (ModelConfig): Model configuration for loading the model
@@ -406,6 +411,15 @@ def run_quantize_with_qep_arch(
 
     inps_f = inps_q.clone()
     kwargs = move_kwargs_to_device(kwargs, device)
+
+    # Copy processed blocks back instead when blocks share tensors: releasing a shared tensor
+    # with its first block would leave the later blocks without data.
+    should_release_processed_blocks = not blocks_share_tensors(blocks)
+    if not should_release_processed_blocks:
+        logger.info(
+            "Transformer blocks share parameters or buffers, so processed blocks are copied "
+            "back to the CPU instead of being released to the meta device."
+        )
 
     logger.info("Quantizing the model using %s", quantizer.name)
 
@@ -667,8 +681,12 @@ def run_quantize_with_qep_arch(
         mse = _compute_block_mse(inps_q, inps_f, batch_size, device)
         logger.info("Block %d MSE: %.6e", block_idx + 1, mse)
 
-        # free memory
-        block_q.cpu()
+        if should_release_processed_blocks:
+            # Release rather than block_q.cpu(): host copies of every processed block would
+            # add up to the whole model.
+            block_q.to("meta")
+        else:
+            block_q.cpu()
         empty_cache(device)
 
     quantizer.execute_post_processing()

@@ -7,7 +7,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from onecomp.qep._quantize_with_qep_arch import _compute_block_mse
+from onecomp.qep._qep_config import QEPConfig
+from onecomp.qep._quantize_with_qep_arch import _compute_block_mse, run_quantize_with_qep_arch
+from onecomp.quantizer.gptq import GPTQ
+from tests.onecomp.fixtures.tiny_llama import (
+    make_fake_model_config,
+    make_random_calibration_inputs,
+    make_tiny_llama,
+)
 
 
 def test_compute_block_mse_averages_over_all_elements_with_a_ragged_last_batch() -> None:
@@ -36,3 +43,49 @@ def test_compute_block_mse_leaves_float32_inputs_on_the_cpu_unchanged() -> None:
     assert mse == pytest.approx(F.mse_loss(inps_q_before, inps_f_before).item(), rel=1e-6)
     assert torch.equal(inps_q, inps_q_before)
     assert torch.equal(inps_f, inps_f_before)
+
+
+def test_processed_blocks_are_released_to_meta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Architecture-aware QEP leaves the transformer blocks on meta, not the embeddings."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    monkeypatch.setattr(
+        "onecomp.qep._quantize_with_qep_arch.prepare_calibration_dataset",
+        make_random_calibration_inputs,
+    )
+
+    run_quantize_with_qep_arch(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=QEPConfig(device="cpu"),
+        calibration_config=None,
+        report_progress=False,
+    )
+
+    layers = model.model.layers
+    assert all(t.is_meta for t in [*layers.parameters(), *layers.buffers()])
+    assert not model.model.embed_tokens.weight.is_meta
+
+
+def test_processed_blocks_are_copied_back_when_blocks_share_a_submodule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a shared ``self_attn``, QEP keeps the processed blocks on the CPU instead of meta."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    layers[1].self_attn = layers[0].self_attn
+    monkeypatch.setattr(
+        "onecomp.qep._quantize_with_qep_arch.prepare_calibration_dataset",
+        make_random_calibration_inputs,
+    )
+
+    run_quantize_with_qep_arch(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=QEPConfig(device="cpu"),
+        calibration_config=None,
+        report_progress=False,
+    )
+
+    assert all(t.device.type == "cpu" for t in [*layers.parameters(), *layers.buffers()])

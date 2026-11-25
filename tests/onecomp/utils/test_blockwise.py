@@ -23,6 +23,7 @@ from onecomp.utils.blockwise import (
     _compute_per_type_attention_masks,
     _create_linear_attention_mask,
     _get_block_layer_type,
+    blocks_share_tensors,
     expand_kwargs_batch,
     forward_input,
     get_blocks_and_inputs,
@@ -784,3 +785,32 @@ def test_forward_input_inplace_carries_shared_kv_like_the_default() -> None:
     assert len(stored) == len(default_stored)
     for stored_tensor, default_tensor in zip(stored, default_stored):
         assert torch.equal(stored_tensor, default_tensor)
+
+
+class _BlockWithBuffer(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = nn.Linear(2, 2)
+        self.register_buffer("scale", torch.ones(2))
+
+
+def _make_two_blocks_sharing(shared: str | None) -> nn.ModuleList:
+    blocks = nn.ModuleList([_BlockWithBuffer(), _BlockWithBuffer()])
+    if shared == "submodule":
+        blocks[1].linear = blocks[0].linear
+    elif shared == "parameter":
+        blocks[1].linear.weight = blocks[0].linear.weight
+    elif shared == "buffer":
+        blocks[1].scale = blocks[0].scale
+    return blocks
+
+
+@pytest.mark.parametrize("shared", ["submodule", "parameter", "buffer"])
+def test_blocks_share_tensors_is_true_when_two_blocks_hold_the_same_tensor(shared: str) -> None:
+    """A submodule, a parameter or a buffer held by two blocks counts as shared."""
+    assert blocks_share_tensors(_make_two_blocks_sharing(shared))
+
+
+def test_blocks_share_tensors_is_false_for_blocks_with_their_own_tensors() -> None:
+    """Two blocks of the same class, each with its own tensors, share nothing."""
+    assert not blocks_share_tensors(_make_two_blocks_sharing(None))

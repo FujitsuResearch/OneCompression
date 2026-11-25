@@ -24,8 +24,14 @@ import pytest
 import torch
 
 from onecomp import CalibrationConfig, LPCDConfig, ModelConfig, Runner, setup_logger
+from onecomp.lpcd._lpcd_runner import run_quantize_with_lpcd
 from onecomp.qep import QEPConfig
 from onecomp.quantizer.gptq import GPTQ
+from tests.onecomp.fixtures.tiny_llama import (
+    make_fake_model_config,
+    make_random_calibration_inputs,
+    make_tiny_llama,
+)
 
 MODEL_ID = "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T"
 
@@ -233,3 +239,47 @@ class TestLPCDBehavior:
                 f"{name}: pre-attention projection diverges from baseline "
                 f"(rel_err={rel_err:.2e})"
             )
+
+
+def test_processed_blocks_are_released_to_meta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LPCD leaves the transformer blocks on meta, not the embeddings."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    layers = model.model.layers
+    assert all(t.is_meta for t in [*layers.parameters(), *layers.buffers()])
+    assert not model.model.embed_tokens.weight.is_meta
+
+
+def test_processed_blocks_are_copied_back_when_blocks_share_a_submodule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a shared ``self_attn``, LPCD copies the processed blocks back to the CPU."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    layers[1].self_attn = layers[0].self_attn
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    assert all(t.device.type == "cpu" for t in [*layers.parameters(), *layers.buffers()])

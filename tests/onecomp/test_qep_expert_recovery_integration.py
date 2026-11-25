@@ -300,7 +300,9 @@ def test_expert_never_selected_falls_back_to_rtn(monkeypatch, caplog):
 
 
 @pytest.mark.parametrize("groupsize", [-1, 2, 12])
-def test_rtn_fallback_weight_is_actually_applied_to_the_module(monkeypatch, caplog, groupsize):
+def test_rtn_fallback_weight_is_actually_applied_to_the_module(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, groupsize: int
+) -> None:
     """The RTN-fallback ``GPTQResult`` must actually flow into the module's
 
     live weight, not just sit unused in ``quantizer.results``. A
@@ -308,11 +310,22 @@ def test_rtn_fallback_weight_is_actually_applied_to_the_module(monkeypatch, capl
     scale/zero orientation for per-channel groupsize) would only surface as
     a caught-and-logged error here, leaving the original weight in place
     without failing the run -- so this checks both the weight and the log.
+    The run releases the processed block to meta, so the weight is the one
+    the block's last forward used.
     """
     torch.manual_seed(0)
     model = _ToyModel()
-    expert2_down_proj = model.model.layers[0].mlp.experts[2].down_proj
+    block = model.model.layers[0]
+    expert2_down_proj = block.mlp.experts[2].down_proj
     original_weight = expert2_down_proj.weight.data.clone()
+    weights_in_forward = []
+
+    def record_expert2_weight(module: nn.Module, _args: object, _output: object) -> None:
+        # block_f is a deepcopy of this block and carries this hook too.
+        if module is block:
+            weights_in_forward.append(expert2_down_proj.weight.data.clone())
+
+    block.register_forward_hook(record_expert2_weight)
 
     monkeypatch.setattr(
         "onecomp.qep._quantize_with_qep_arch.prepare_calibration_dataset",
@@ -335,8 +348,9 @@ def test_rtn_fallback_weight_is_actually_applied_to_the_module(monkeypatch, capl
     # end of the run, so look the name up via the model tree instead.
     name = next(n for n in _names_for_expert(model, 2) if n.endswith("down_proj"))
     expected = quantizer.results[name].compute_dequantized_weight().to(original_weight.dtype)
-    assert torch.equal(expert2_down_proj.weight.data, expected)
-    assert not torch.equal(expert2_down_proj.weight.data, original_weight)
+    assert torch.equal(weights_in_forward[-1], expected)
+    assert not torch.equal(weights_in_forward[-1], original_weight)
+    assert expert2_down_proj.weight.is_meta
 
 
 def test_recovery_is_logged_once_with_correct_count(monkeypatch, caplog):
