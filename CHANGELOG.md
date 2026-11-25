@@ -8,11 +8,11 @@
   of concatenating them into new tensors, and the first block's input is no longer kept
   to the end, so the calibration activations take two tensors of
   `num_calibration_samples × max_length × hidden_size` elements instead of up to five
-  at a time, besides one batch of outputs while a block runs on the CPU. If a block
-  returns another dtype or shape than its input, or a tensor that shares memory with the
-  input tensor, its outputs still go to new tensors and the first block's input stays
-  referenced, so a third tensor stays from that block on. Quantization results are
-  unchanged.
+  at a time while both can be overwritten, besides batch-sized buffers while a block runs
+  on the CPU. If a block returns another dtype or shape than its input, or a tensor that
+  shares memory with the input tensor, its outputs still go to new tensors; when this
+  happens to the quantized block, the first block's input stays referenced, so a third
+  tensor stays from that block on. Quantization results are unchanged.
 - `onecomp.utils.forward_input` accepts a keyword-only `inplace` argument (default
   `False`) that writes each batch's output over the input tensor and returns it on its
   own device. If the input tensor is not a contiguous dense floating-point tensor,
