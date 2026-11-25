@@ -242,9 +242,21 @@ class TestLPCDBehavior:
 
 
 def test_processed_blocks_are_released_to_meta(monkeypatch: pytest.MonkeyPatch) -> None:
-    """LPCD leaves the transformer blocks on meta, not the embeddings."""
+    """On CUDA, LPCD moves the first block to meta before the second block first runs, and
+    leaves every transformer block, but not the embeddings, on meta."""
     torch.manual_seed(0)
     model = make_tiny_llama()
+    layers = model.model.layers
+    first_block_on_meta = []
+
+    def record_first_block_state(module: torch.nn.Module, _args: object) -> None:
+        # block_f is a deepcopy of the second block and carries this hook too.
+        if module is layers[1] and not first_block_on_meta:
+            first_block_on_meta.append(
+                all(t.is_meta for t in [*layers[0].parameters(), *layers[0].buffers()])
+            )
+
+    layers[1].register_forward_pre_hook(record_first_block_state)
     monkeypatch.setattr(
         "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
     )
@@ -257,7 +269,7 @@ def test_processed_blocks_are_released_to_meta(monkeypatch: pytest.MonkeyPatch) 
         calibration_config=None,
     )
 
-    layers = model.model.layers
+    assert first_block_on_meta == [True]
     assert all(t.is_meta for t in [*layers.parameters(), *layers.buffers()])
     assert not model.model.embed_tokens.weight.is_meta
 

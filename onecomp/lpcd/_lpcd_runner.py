@@ -87,8 +87,9 @@ def run_quantize_with_lpcd(
     inps_f = inps_q.clone()
     kwargs = move_kwargs_to_device(kwargs, device)
 
-    # Copy processed blocks back instead when blocks share tensors: releasing a shared tensor
-    # with its first block would leave the later blocks without data.
+    # Copy processed blocks back instead when blocks share tensors: a shared submodule moved to
+    # meta with its first block would leave the later blocks without its data, and so would a
+    # shared parameter under torch.__future__.set_swap_module_params_on_conversion(True).
     should_release_processed_blocks = not blocks_share_tensors(blocks)
     if not should_release_processed_blocks:
         logger.info(
