@@ -568,6 +568,21 @@ def test_forward_input_inplace_writes_the_default_output_into_inps(device: str) 
     assert torch.equal(out, expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_forward_input_inplace_returns_inps_on_the_gpu_when_every_batch_is_written() -> None:
+    """``inps`` on the GPU, overwritten by every batch, comes back on the GPU with the
+    default path's values, which the default path returns on the CPU."""
+    gpu = torch.device("cuda")
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float16, device=gpu).reshape(5, 4, 6)
+    expected = forward_input(inps.clone(), _AffineBlock(), {}, batch_size=2, device=gpu)
+
+    out = forward_input(inps, _AffineBlock(), {}, batch_size=2, device=gpu, inplace=True)
+
+    assert out is inps
+    assert out.device.type == "cuda"
+    assert torch.equal(out.cpu(), expected)
+
+
 @pytest.mark.parametrize(
     "out_dtype, out_features", [(torch.float32, None), (None, 3)], ids=["dtype", "shape"]
 )
@@ -617,6 +632,28 @@ def test_forward_input_inplace_returns_a_new_tensor_when_the_output_shares_the_i
     assert torch.equal(out, expected)
 
 
+class _SparseOutputBlock(nn.Module):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return (hidden_states * 2 + 1).to_sparse()
+
+
+def test_forward_input_inplace_returns_a_new_tensor_when_the_block_returns_a_sparse_tensor() -> (
+    None
+):
+    """A sparse COO output of the input's dtype and shape gets a new sparse tensor, as by
+    default; ``inps`` is intact."""
+    cpu = torch.device("cpu")
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float32).reshape(5, 4, 6)
+    original = inps.clone()
+    expected = forward_input(original, _SparseOutputBlock(), {}, batch_size=2, device=cpu)
+
+    out = forward_input(inps, _SparseOutputBlock(), {}, batch_size=2, device=cpu, inplace=True)
+
+    assert out.layout == expected.layout == torch.sparse_coo
+    assert torch.equal(inps, original)
+    assert torch.equal(out.to_dense(), expected.to_dense())
+
+
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_forward_input_inplace_returns_a_new_tensor_when_inps_samples_share_memory(
     batch_size: int,
@@ -650,6 +687,42 @@ def test_forward_input_inplace_overwrites_an_inference_tensor_only_in_inference_
         out = forward_input(inps, _AffineBlock(), {}, batch_size=2, device=cpu, inplace=True)
 
     assert (out is inps) == in_inference_mode
+    assert torch.equal(out, expected)
+
+
+class _RequantizingBlock(nn.Module):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return torch.quantize_per_tensor(hidden_states.dequantize() * 2, 0.5, 3, torch.quint8)
+
+
+def test_forward_input_inplace_returns_a_new_tensor_for_quantized_inps() -> None:
+    """A quint8 ``inps`` whose block returns another scale and zero point is not overwritten,
+    so the outputs keep their own quantization parameters as by default."""
+    cpu = torch.device("cpu")
+    values = torch.arange(5 * 4 * 6, dtype=torch.float32).reshape(5, 4, 6)
+    inps = torch.quantize_per_tensor(values, 1.0, 0, torch.quint8)
+    expected = forward_input(inps.clone(), _RequantizingBlock(), {}, batch_size=2, device=cpu)
+
+    out = forward_input(inps, _RequantizingBlock(), {}, batch_size=2, device=cpu, inplace=True)
+
+    assert out is not inps
+    assert torch.equal(inps.dequantize(), values)
+    assert torch.equal(out.dequantize(), expected.dequantize())
+
+
+def test_forward_input_inplace_returns_a_new_tensor_when_inps_requires_grad() -> None:
+    """An ``inps`` that requires grad is not overwritten, so the output does not require grad,
+    as by default."""
+    cpu = torch.device("cpu")
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float32).reshape(5, 4, 6).requires_grad_()
+    original = inps.detach().clone()
+    expected = forward_input(original, _AffineBlock(), {}, batch_size=2, device=cpu)
+
+    out = forward_input(inps, _AffineBlock(), {}, batch_size=2, device=cpu, inplace=True)
+
+    assert out is not inps
+    assert not out.requires_grad
+    assert torch.equal(inps.detach(), original)
     assert torch.equal(out, expected)
 
 

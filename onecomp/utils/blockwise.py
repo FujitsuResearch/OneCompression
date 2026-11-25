@@ -518,8 +518,9 @@ def forward_input(
         device (torch.device): Device to move the input
         inplace (bool): If True, write each batch's output over that batch of ``inps``
             and return ``inps`` instead of allocating a new tensor. The outputs go to a
-            new CPU tensor as with False if ``inps`` is not contiguous or is an inference
-            tensor outside inference mode, and from the first batch whose output differs
+            new CPU tensor as with False if ``inps`` is not a contiguous dense
+            floating-point tensor, requires grad or is an inference tensor outside
+            inference mode, and from the first batch whose output is not dense, differs
             from its input in dtype or shape or shares the storage of ``inps``. ``inps``
             is overwritten in part or in full, so do not use it after the call. Pass True
             only if no output overlaps ``inps`` in memory without sharing its storage (as
@@ -531,7 +532,8 @@ def forward_input(
             result can differ from False.
 
     Returns:
-        torch.Tensor: The output of the block
+        torch.Tensor: The output of the block, on the CPU. With ``inplace=True``, ``inps``
+            itself on its own device if every batch was written over it.
     """
     pli = kwargs.get(_PER_LAYER_INPUTS_KEY)
     next_inps = []
@@ -541,9 +543,14 @@ def forward_input(
     stores_shared_kv = getattr(self_attn, "store_full_length_kv", False)
     # Only a contiguous inps is overwritten: in an expanded view, for example, samples share
     # memory, so writing one batch's output would change the input of a later batch. Nor is
-    # an inference tensor outside inference mode, where torch refuses in-place updates of it.
+    # an inference tensor outside inference mode, where torch refuses in-place updates of it,
+    # a quantized one, whose copy_ keeps its own scale and zero point instead of the output's,
+    # or one that requires grad, which the default path would not return.
     inplace = (
         inplace
+        and inps.layout == torch.strided
+        and inps.is_floating_point()
+        and not inps.requires_grad
         and inps.is_contiguous()
         and (torch.is_inference_mode_enabled() or not inps.is_inference())
     )
@@ -555,9 +562,10 @@ def forward_input(
         out = out[0] if isinstance(out, tuple) else out
         # copy_ would cast or broadcast silently, changing the next block's input, and fails
         # on an output that partly overlaps its input, so switch to a new tensor instead,
-        # starting from the outputs already written.
+        # starting from the outputs already written. A sparse output has no storage to compare.
         if inplace and (
-            out.dtype != inps.dtype
+            out.layout != torch.strided
+            or out.dtype != inps.dtype
             or out.shape != inp.shape
             or out.untyped_storage().data_ptr() == inps.untyped_storage().data_ptr()
         ):
