@@ -4,15 +4,18 @@
 
 ### Enhancement
 
-- Architecture-aware QEP and LPCD now release processed transformer blocks instead of
-  copying them back to the CPU, which used to rebuild the whole model in host memory
-  even when its weights were memory-mapped from the checkpoint. Weights that load as
-  memory-mapped views of the checkpoint and are not rebuilt afterwards (this needs a
-  `ModelConfig.dtype` that matches the dtype stored in the checkpoint) now stay
-  memory-mapped; converted weights and weights rebuilt on or after loading, such as
-  fused, dequantized or split MoE experts, are freed block by block. Models whose
-  transformer blocks share parameters or buffers still copy processed blocks back to
-  the CPU. Quantization results are unchanged.
+- Architecture-aware QEP and LPCD now release each processed transformer block to the
+  meta device instead of keeping it in host memory until the end of the run. Blocks
+  processed on the GPU used to be copied back into anonymous memory, even when their
+  weights had been memory-mapped from the checkpoint. Blocks not processed yet keep their
+  weights as loaded: memory-mapped views of the checkpoint if the weights load as such
+  and are not rebuilt afterwards (this needs a `ModelConfig.dtype` that matches the dtype
+  stored in the checkpoint), or anonymous memory, as for converted weights and weights
+  rebuilt on or after loading, such as fused, dequantized or split MoE experts. Each
+  released block drops the storage of its weights and buffers without copying it back to
+  the CPU. Models whose transformer blocks share parameters or buffers still copy
+  processed blocks back to the CPU, and so does each block that holds PyTorch quantized
+  tensors, which cannot be moved to the meta device. Quantization results are unchanged.
 - With architecture-aware QEP and LPCD, processed transformer blocks may be on the meta
   device when `Quantizer.execute_post_processing()` is called, so post-processing in a
   custom quantizer cannot rely on reading their weights. The built-in quantizers do not
@@ -20,9 +23,11 @@
 
 ### Tests
 
-- Added tests that check architecture-aware QEP and LPCD release processed blocks, or
-  copy them back when blocks share a submodule. The MoE RTN-fallback test now checks the
-  applied weight in the block's last forward pass before the block is released.
+- Added tests that check architecture-aware QEP and LPCD release each processed block
+  before the next block runs, copy processed blocks back when blocks share a submodule,
+  and copy back only the block that holds a quantized buffer. The MoE RTN-fallback test
+  now checks the applied weight in the block's last forward pass before the block is
+  released.
 
 ## [v1.5.0(WIP)+perf/forward-input-inplace] 2026-11-24
 
