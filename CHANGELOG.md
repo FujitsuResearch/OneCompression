@@ -10,9 +10,9 @@
   `num_calibration_samples × max_length × hidden_size` elements instead of up to five
   at a time while both can be overwritten, besides batch-sized buffers while a block runs
   on the CPU. If a block returns another dtype or shape than its input, or a tensor that
-  shares memory with the input tensor, its outputs still go to new tensors; when this
-  happens to the quantized block, the first block's input stays referenced, so a third
-  tensor stays from that block on. Quantization results are unchanged.
+  shares memory with the input tensor, its outputs still go to new tensors: while that
+  block runs, its output batches and their concatenation are also held, and their size
+  depends on the shape and dtype of the outputs. Quantization results are unchanged.
 - `onecomp.utils.forward_input` accepts a keyword-only `inplace` argument (default
   `False`) that writes each batch's output over the input tensor and returns it on its
   own device. If the input tensor is not a contiguous dense floating-point tensor,
@@ -32,6 +32,8 @@
   tensors, quantized inputs, inputs that require grad, inputs whose samples share memory
   and blocks that return their input, a view of it or a sparse tensor, and for every
   block of small models of the supported architectures on the CPU and on CUDA.
+- Added tests that architecture-aware QEP and LPCD no longer reference the first block's
+  input after the quantized first block's outputs go to a new tensor.
 
 ## [v1.5.0(WIP)+perf/qep-block-mse-on-device] 2026-11-24
 
