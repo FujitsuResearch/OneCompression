@@ -73,10 +73,9 @@ def run_quantize_with_lpcd(
     quantizer.setup(model)
 
     # 1. Prepare transformer blocks and their inputs
-    blocks, inps, kwargs = get_blocks_and_inputs(model, model_inputs, batch_size)
+    blocks, inps_q, kwargs = get_blocks_and_inputs(model, model_inputs, batch_size)
 
-    inps_q = inps
-    inps_f = inps.clone()
+    inps_f = inps_q.clone()
     kwargs = move_kwargs_to_device(kwargs, device)
 
     logger.info("Quantizing the model using %s", quantizer.name)
