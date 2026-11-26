@@ -13,8 +13,8 @@
 
 ### Tests
 
-- Added a test that the block MSE is the mean over all elements when the last batch is
-  smaller than the others.
+- Added tests that the block MSE is the mean over all elements when the last batch is
+  smaller than the others, and that it leaves float32 inputs on the CPU unchanged.
 
 ## [Unreleased]
 
