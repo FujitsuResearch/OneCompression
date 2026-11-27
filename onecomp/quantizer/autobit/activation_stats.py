@@ -6,6 +6,11 @@ Author: Akihiro Yoshida
 
 """
 
+from collections.abc import Generator
+from contextlib import contextmanager
+from logging import Logger
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -17,6 +22,9 @@ from onecomp.utils.blockwise import (
     move_kwargs_to_device,
 )
 from onecomp.utils.device import empty_cache, get_default_device
+
+if TYPE_CHECKING:
+    from onecomp.calibration import CalibrationConfig
 
 
 def _find_head_modules(model, blocks):
@@ -73,19 +81,37 @@ def _is_kv_shared_block(block):
 
 
 def collect_activation_stats_blockwise(
-    model,
-    candidates,
-    calibration_config,
+    model: nn.Module,
+    candidates: list[tuple[str, nn.Module]],
+    calibration_config: "CalibrationConfig",
     *,
-    use_curvature_b=True,
-    batch_size=16,
-    device=None,
-    logger=None,
-):
+    use_curvature_b: bool = True,
+    batch_size: int = 16,
+    device: torch.device | str | None = None,
+    logger: Logger | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor | None]]:
     """Collect full Gram and curvature matrices via block-wise processing.
 
+    Each block (and the final norm and lm_head for the curvature) is moved to
+    ``device`` only while it is processed. Afterwards its parameters get their
+    original CPU tensors back and its buffers and any parameter gradients are
+    copied back to the CPU, so a model loaded on the CPU keeps its weights where
+    they were.
+
+    Args:
+        model (nn.Module): Causal LM to collect statistics for.
+        candidates (list[tuple[str, nn.Module]]): (name, Linear) pairs to collect for.
+        calibration_config (CalibrationConfig): Calibration data settings.
+        use_curvature_b (bool): Also collect the curvature (output-gradient) diagonal.
+        batch_size (int): Number of samples per block forward/backward.
+        device (torch.device | str | None): Compute device. Defaults to
+            ``get_default_device()``.
+        logger (Logger | None): Logger for progress messages.
+
     Returns:
-        tuple[dict, dict]: (a_diag, b_diag)
+        tuple[dict[str, torch.Tensor], dict[str, torch.Tensor | None]]: (a_diag, b_diag)
+        keyed by candidate name. ``b_diag`` values are None when
+        ``use_curvature_b`` is False.
     """
     from transformers import AutoTokenizer
 
@@ -145,18 +171,16 @@ def collect_activation_stats_blockwise(
 
     for block_idx, block in enumerate(blocks):
 
-        block.to(device)
+        with _move_temporarily(block, device):
+            hooks = []
+            for name, module in block_to_candidates.get(block_idx, []):
+                hooks.append(module.register_forward_hook(_make_fwd_hook(name, a_accum, counts)))
 
-        hooks = []
-        for name, module in block_to_candidates.get(block_idx, []):
-            hooks.append(module.register_forward_hook(_make_fwd_hook(name, a_accum, counts)))
+            inps = forward_input(inps, block, kwargs, batch_size, device)
+            saved_inps.append(inps)
 
-        inps = forward_input(inps, block, kwargs, batch_size, device)
-        saved_inps.append(inps)
-
-        for h in hooks:
-            h.remove()
-        block.cpu()
+            for h in hooks:
+                h.remove()
         empty_cache(device)
 
     # Collect b_diag
@@ -183,31 +207,29 @@ def collect_activation_stats_blockwise(
         for block_idx in range(len(blocks) - 1, -1, -1):
             block = blocks[block_idx]
 
-            block.to(device)
+            with _move_temporarily(block, device):
+                orig_grad_flags = {}
+                for p in block.parameters():
+                    orig_grad_flags[p] = p.requires_grad
+                    p.requires_grad_(True)
 
-            orig_grad_flags = {}
-            for p in block.parameters():
-                orig_grad_flags[p] = p.requires_grad
-                p.requires_grad_(True)
+                hooks = []
+                for name, module in block_to_candidates.get(block_idx, []):
+                    hooks.append(module.register_full_backward_hook(_make_bwd_hook(name, b_accum)))
 
-            hooks = []
-            for name, module in block_to_candidates.get(block_idx, []):
-                hooks.append(module.register_full_backward_hook(_make_bwd_hook(name, b_accum)))
+                grad = backward_input(
+                    saved_inps[block_idx],
+                    block,
+                    grad,
+                    kwargs,
+                    batch_size,
+                    device,
+                )
 
-            grad = backward_input(
-                saved_inps[block_idx],
-                block,
-                grad,
-                kwargs,
-                batch_size,
-                device,
-            )
-
-            for p, flag in orig_grad_flags.items():
-                p.requires_grad_(flag)
-            for h in hooks:
-                h.remove()
-            block.cpu()
+                for p, flag in orig_grad_flags.items():
+                    p.requires_grad_(flag)
+                for h in hooks:
+                    h.remove()
             empty_cache(device)
 
     a_diag = {}
@@ -227,6 +249,60 @@ def collect_activation_stats_blockwise(
         empty_cache(original_device)
 
     return a_diag, b_diag
+
+
+@contextmanager
+def _move_temporarily(
+    module: nn.Module, device: torch.device | str
+) -> Generator[None, None, None]:
+    """Move a CPU ``module`` to ``device`` for the ``with`` body, then back to the CPU.
+
+    Parameters get their original tensors back. Their gradients, if any, and the
+    buffers are copied to the CPU as ``module.cpu()`` does, so a buffer that the body
+    replaced or updated is kept. The same happens when moving to ``device`` or the
+    body raises, and the exception propagates. If ``to()`` registers new parameters
+    (the overwrite flag of ``torch.__future__``), a parameter registered twice in
+    ``module`` is moved as two parameters and gets back only the gradient of its
+    later registration, or none if that one has no gradient.
+
+    Args:
+        module (nn.Module): Module on the CPU whose parameters and buffers are moved.
+        device (torch.device | str): Device for the body.
+
+    Yields:
+        None
+    """
+    # Put the original parameters back rather than calling module.cpu(): .cpu() makes new host
+    # copies, which turns mmap-backed checkpoint weights into anonymous memory.
+    params = [
+        (owner, name, param, param.data)
+        for owner in module.modules()
+        for name, param in owner.named_parameters(recurse=False, remove_duplicate=False)
+    ]
+    try:
+        # Inside the try: a move that fails halfway, for example on running out of device
+        # memory, would otherwise leave the module split between the devices.
+        module.to(device)
+        yield
+    finally:
+        # Both steps: to() either moves .data of the same Parameter or registers a new one,
+        # depending on the devices and torch.__future__ flags.
+        for owner, name, param, original_data in params:
+            # Take the gradient from the parameter registered now rather than from param:
+            # under the overwrite flag, to() registers a new one and the body's backward
+            # fills that one.
+            grad = getattr(owner, name).grad
+            param.data = original_data
+            # Gradients too, as module.cpu() would: to() moves them with the parameters, and
+            # a backward that raised in the body leaves new ones on the device.
+            param.grad = None if grad is None else grad.cpu()
+            setattr(owner, name, param)
+        # Copy buffers back rather than putting the originals back: forward may replace or
+        # update a buffer, such as a rotary cache extended for a longer input together with
+        # the attribute that records its length.
+        for owner in module.modules():
+            for name, buffer in list(owner.named_buffers(recurse=False, remove_duplicate=False)):
+                setattr(owner, name, buffer.cpu())
 
 
 def _make_fwd_hook(key, A_accum, counts):
@@ -251,32 +327,48 @@ def _make_bwd_hook(key, B_accum):
     return hook
 
 
-def _compute_loss_grad(final_hidden, norm, lm_head, input_ids, device):
+def _compute_loss_grad(
+    final_hidden: torch.Tensor,
+    norm: nn.Module,
+    lm_head: nn.Module,
+    input_ids: torch.Tensor,
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Return the gradient of the next-token loss w.r.t. the last block's output.
+
+    Args:
+        final_hidden (torch.Tensor): Output of the last block, (num_samples, seq_len, hidden).
+        norm (nn.Module): Final norm applied before ``lm_head``.
+        lm_head (nn.Module): Output projection to the vocabulary.
+        input_ids (torch.Tensor): Token ids, (num_samples, seq_len).
+        device (torch.device | str): Compute device.
+
+    Returns:
+        torch.Tensor: Gradient with the shape of ``final_hidden``, on the CPU.
+    """
     all_grads = []
 
-    norm.to(device)
-    lm_head.to(device)
+    with _move_temporarily(norm, device), _move_temporarily(lm_head, device):
+        for i in range(final_hidden.shape[0]):
+            out_i = final_hidden[i : i + 1].to(device)
+            out_i = out_i.detach().requires_grad_(True)
+            ids_i = input_ids[i : i + 1].to(device)
 
-    for i in range(final_hidden.shape[0]):
-        out_i = final_hidden[i : i + 1].to(device)
-        out_i = out_i.detach().requires_grad_(True)
-        ids_i = input_ids[i : i + 1].to(device)
+            with torch.enable_grad():
+                normed = norm(out_i)
+                logits = lm_head(normed)
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = ids_i[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                )
+                # autograd.grad rather than loss.backward(): backward() would also fill
+                # norm.weight.grad and lm_head.weight.grad, which nothing reads or frees.
+                (grad_i,) = torch.autograd.grad(loss, out_i)
 
-        with torch.enable_grad():
-            normed = norm(out_i)
-            logits = lm_head(normed)
-            shift_logits = logits[:, :-1, :].contiguous()
-            shift_labels = ids_i[:, 1:].contiguous()
-            loss = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-            )
-            loss.backward()
+            all_grads.append(grad_i.cpu())
 
-        all_grads.append(out_i.grad.cpu())
-
-    norm.cpu()
-    lm_head.cpu()
     empty_cache(device)
 
     return torch.cat(all_grads)
