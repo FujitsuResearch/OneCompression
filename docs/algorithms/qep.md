@@ -49,6 +49,50 @@ OneComp provides two QEP implementations, controlled by the `QEPConfig.general` 
 - Processes one transformer block at a time to minimize GPU memory usage
 - **Recommended** for Llama-like architectures
 
+#### Host memory
+
+The architecture-aware implementation loads the model on the CPU and moves one
+transformer block at a time to `QEPConfig.device`. Host memory holds:
+
+- **The model weights, except those of the processed blocks**: the transformer blocks
+  not processed yet and the layers outside the blocks, such as the embeddings, the final
+  norm and `lm_head`. Weights that load as memory-mapped views of the safetensors files
+  and are not rebuilt afterwards stay memory-mapped and use no anonymous memory. This
+  needs `ModelConfig.dtype` to match the dtype stored in the checkpoint. When the dtypes
+  differ, the whole model is converted into anonymous memory on load. Weights rebuilt on
+  or after loading also use anonymous memory, even with matching dtypes: for example,
+  MoE expert weights fused on load or dequantized from MXFP4, and GPT-OSS expert
+  weights, which are copied when they are split into per-expert layers before
+  quantization. Each processed block is released to the meta device, so the block
+  weights in anonymous memory are freed block by block.
+- **Two activation tensors**, one for the quantized blocks and one for the full-precision
+  reference. Each has the shape and dtype of the block inputs it holds, normally
+  `num_calibration_samples × max_length × hidden_size` elements in the model dtype. For
+  example, with float16 or bfloat16 activations (2 bytes per element), 512 samples of
+  2048 tokens with a hidden size of 4096 take 8 GiB each.
+  If a transformer block returns another dtype or shape than its input, or a tensor that
+  shares memory with the activation tensor, its output batches and their concatenation
+  are also held while it runs, sized by the shape and dtype of its outputs.
+- **The quantization results.**
+
+If transformer blocks share parameters or buffers, processed blocks stay in host memory
+instead of being released, and so does each block that holds PyTorch quantized
+tensors, which cannot be moved to the meta device. When `QEPConfig.device` is a GPU,
+these blocks are copied back from it into anonymous memory.
+
+Models that pass extra per-sample inputs to the transformer blocks need more memory
+than listed above, on the host and on `QEPConfig.device`. Gemma 4 E2B and E4B build
+per-layer inputs and keep shared key and value states for all calibration samples.
+Relative to one activation tensor, the per-layer inputs are
+`num_hidden_layers × hidden_size_per_layer_input / hidden_size` times as large, and the
+shared key and value states
+`2 × num_key_value_heads × (head_dim + global_head_dim) / hidden_size` times.
+
+With `AutoBitQuantizer`'s activation-aware assignment, collecting the activation
+statistics before quantization also keeps the input of every transformer block
+(`num_hidden_layers + 1` tensors of the size above, sized by
+`AutoBitQuantizer.calibration_config`) until the statistics are collected.
+
 ### Generic (`general=True`)
 
 - Architecture-independent implementation
