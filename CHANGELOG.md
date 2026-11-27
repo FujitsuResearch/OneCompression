@@ -1,5 +1,32 @@
 # Change log
 
+## [v1.5.0(WIP)+perf/autobit-stats-keep-cpu-params] 2026-11-27
+
+### Enhancement
+
+- AutoBit's activation-aware assignment (the default of `Runner.auto_run`) now puts the
+  parameters of each transformer block, the final norm and `lm_head` back on their
+  original CPU tensors after collecting activation statistics instead of copying them
+  back, so memory-mapped weights stay memory-mapped, and it no longer leaves weight
+  gradients of the norm and `lm_head` allocated for the rest of the run. Buffers and
+  any gradients are still copied back, so buffers that the forward pass replaced or
+  updated are kept. This also happens, before the error propagates, when moving a
+  module to the device or processing it raises. Assignments and quantization results
+  are unchanged.
+
+### Documentation
+
+- Added a "Host memory" section to the QEP page and a pointer to it from the LPCD page.
+
+### Tests
+
+- Added tests that check AutoBit's activation statistics keep the original CPU
+  parameters and leave no gradients, with tied and untied `lm_head` and also when
+  `torch.__future__` makes `Module.to()` replace parameters. The helper that puts the
+  parameters back is also tested with an error while moving and in the middle, with
+  gradients under both settings of that flag, and with buffers that the forward pass
+  replaces, updates or adds.
+
 ## [v1.5.0(WIP)+perf/release-processed-blocks] 2026-11-25
 
 ### Enhancement
