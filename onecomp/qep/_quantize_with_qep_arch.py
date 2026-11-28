@@ -32,6 +32,7 @@ from onecomp.quantizer.gptq._gptq import GPTQ, GPTQResult
 from onecomp.quantizer.rtn.rtn_impl import run_rtn
 from onecomp.utils.blockwise import (
     _PER_LAYER_INPUTS_KEY,
+    _iter_device_batches,
     expand_kwargs_batch,
     forward_input,
     get_blocks_and_inputs,
@@ -165,19 +166,18 @@ def compute_hessian_and_crossterm(
     C = torch.zeros((hidden_dim, hidden_dim), device=device)
 
     # compute Hessian and crossterm
-    N = inps_q.size(0)
     nsamples = 0
     pli = kwargs.get(_PER_LAYER_INPUTS_KEY)
+    batch_loader = _iter_device_batches((inps_q, inps_f), batch_size, device)
 
     # compute Hessian and crossterm in batches
-    for first in range(0, N, batch_size):
-        last = min(first + batch_size, N)
+    for first, last, (inps_q_batch, inps_f_batch) in batch_loader:
         bs = last - first
         batch_kwargs = expand_kwargs_batch(kwargs, bs)
         batch_kwargs = prepare_block_kwargs(batch_kwargs, block_q, pli, first, bs, device)
 
-        _ = block_q(inps_q[first:last].to(device), **batch_kwargs)
-        _ = block_f(inps_f[first:last].to(device), **batch_kwargs)
+        _ = block_q(inps_q_batch, **batch_kwargs)
+        _ = block_f(inps_f_batch, **batch_kwargs)
 
         x_q = dest["q"].view(-1, hidden_dim).float()
         x_f = dest["f"].view(-1, hidden_dim).float()
@@ -239,15 +239,15 @@ def _compute_per_module_hessians(
         hessians[i] = torch.zeros((dim, dim), device=device)
         nsamples[i] = 0
 
-    N = inps.size(0)
     pli = kwargs.get(_PER_LAYER_INPUTS_KEY)
+    batch_loader = _iter_device_batches((inps,), batch_size, device)
 
-    for first in range(0, N, batch_size):
-        last = min(first + batch_size, N)
+    # compute Hessian and crossterm in batches
+    for first, last, (inps_batch,) in batch_loader:
         bs = last - first
         batch_kwargs = expand_kwargs_batch(kwargs, bs)
         batch_kwargs = prepare_block_kwargs(batch_kwargs, block, pli, first, bs, device)
-        _ = block(inps[first:last].to(device), **batch_kwargs)
+        _ = block(inps_batch, **batch_kwargs)
 
         for i, m in enumerate(modules):
             if i not in dest:
@@ -405,6 +405,10 @@ def run_quantize_with_qep_arch(
             logger.info("All target layers quantized -- skipping remaining blocks.")
             break
 
+        if block_idx == 0 and torch.device(device).type == "cuda":
+            torch.cuda.synchronize(device)
+            torch.cuda.profiler.start()
+
         block_q = block.to(device)
         block_f = copy.deepcopy(block_q)
 
@@ -477,6 +481,7 @@ def run_quantize_with_qep_arch(
                 ", ".join([quantizer.module_to_name.get(m, "N/A") for m in group_q]),
             )
 
+            torch.cuda.nvtx.range_push("Computing Hessian and cross-term")
             # 3-1. compute hessian and cross-term matrix
             H, delta_hatX, nsamples_arch = compute_hessian_and_crossterm(
                 block_q,
@@ -489,6 +494,7 @@ def run_quantize_with_qep_arch(
                 batch_size,
                 device,
             )
+            torch.cuda.nvtx.range_pop()
 
             # 3-2, For each module in the group, perform weight correction and quantization
             for module in group_q:
@@ -623,5 +629,9 @@ def run_quantize_with_qep_arch(
         # free memory
         block_q.cpu()
         empty_cache(device)
+
+        if block_idx == 0 and torch.device(device).type == "cuda":
+            torch.cuda.synchronize(device)
+            torch.cuda.profiler.stop()
 
     quantizer.execute_post_processing()

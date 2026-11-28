@@ -498,6 +498,51 @@ def _get_block_layer_type(block: nn.Module) -> str | None:
     )
 
 
+def _iter_device_batches(
+    tensors: tuple[torch.Tensor, ...],
+    batch_size: int,
+    device: str | torch.device,
+):
+    """Yield device batches, prefetching pinned CPU inputs on a CUDA stream."""
+    device = torch.device(device)
+    n_samples = tensors[0].size(0)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        for first in range(0, n_samples, batch_size):
+            last = min(first + batch_size, n_samples)
+            yield first, last, tuple(t[first:last].to(device) for t in tensors)
+        return
+
+    copy_stream = torch.cuda.Stream(device=device)
+    inflight = []
+
+    def enqueue(first: int, last: int):
+        inflight[:] = [item for item in inflight if not item[1].query()]
+        pinned = tuple(t[first:last].pin_memory() for t in tensors)
+        with torch.cuda.stream(copy_stream):
+            copied = tuple(t.to(device, non_blocking=True) for t in pinned)
+            ready = torch.cuda.Event()
+            ready.record(copy_stream)
+        inflight.append((pinned, ready))
+        return first, last, copied, ready
+
+    current = enqueue(0, min(batch_size, n_samples)) if n_samples else None
+    while current is not None:
+        first, last, copied, ready = current
+        next_first = last
+        next_batch = (
+            enqueue(next_first, min(next_first + batch_size, n_samples))
+            if next_first < n_samples
+            else None
+        )
+        compute_stream = torch.cuda.current_stream(device)
+        compute_stream.wait_event(ready)
+        for tensor in copied:
+            tensor.record_stream(compute_stream)
+        yield first, last, copied
+        current = next_batch
+    copy_stream.synchronize()
+
+
 @torch.no_grad()
 def forward_input(
     inps: torch.Tensor,
@@ -524,11 +569,13 @@ def forward_input(
     shared_kv_chunks = {}
     self_attn = getattr(block, "self_attn", None)
     stores_shared_kv = getattr(self_attn, "store_full_length_kv", False)
-    for inp in inps.split(batch_size):
-        bs = inp.shape[0]
+    for offset, last, (inp_batch,) in _iter_device_batches(
+        (inps,), batch_size, device
+    ):
+        bs = last - offset
         batch_kwargs = expand_kwargs_batch(kwargs, bs)
         batch_kwargs = prepare_block_kwargs(batch_kwargs, block, pli, offset, bs, device)
-        out = block(inp.to(device), **batch_kwargs)
+        out = block(inp_batch, **batch_kwargs)
         out = out[0] if isinstance(out, tuple) else out
         next_inps.append(out.cpu())
         if stores_shared_kv:
@@ -538,8 +585,6 @@ def forward_input(
                     if isinstance(value, tuple)
                     else value.detach().cpu()
                 )
-        offset += bs
-
     if shared_kv_chunks:
         shared_kv_states = kwargs.get(_SHARED_KV_STATES_KEY)
         if not isinstance(shared_kv_states, UserDict):
