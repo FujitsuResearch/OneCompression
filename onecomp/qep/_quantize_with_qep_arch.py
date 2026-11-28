@@ -20,7 +20,6 @@ from logging import getLogger
 from typing import Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from onecomp.calibration import CalibrationConfig, prepare_calibration_dataset
@@ -34,7 +33,7 @@ from onecomp.utils.blockwise import (
     _PER_LAYER_INPUTS_KEY,
     _iter_device_batches,
     expand_kwargs_batch,
-    forward_input_,
+    forward_input_and_compute_mse,
     get_blocks_and_inputs,
     move_kwargs_to_device,
     prepare_block_kwargs,
@@ -619,12 +618,10 @@ def run_quantize_with_qep_arch(
                 if progress is not None:
                     progress.step_complete(name)
 
-        # forward input to the next block
-        inps_q = forward_input_(inps_q, block_q, kwargs, batch_size, device)
-        inps_f = forward_input_(inps_f, block_f, kwargs, batch_size, device)
-
-        # Compute MSE between quantized and full-precision block outputs
-        mse = F.mse_loss(inps_q.float(), inps_f.float()).item()
+        # Forward both paths to the next block and compute their output MSE.
+        inps_q, inps_f, mse = forward_input_and_compute_mse(
+            inps_q, inps_f, block_q, block_f, kwargs, batch_size, device
+        )
         logger.info("Block %d MSE: %.6e", block_idx + 1, mse)
 
         # free memory

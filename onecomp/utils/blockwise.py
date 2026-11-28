@@ -602,42 +602,59 @@ def forward_input(
 
 
 @torch.no_grad()
-def forward_input_(
-    inps: torch.Tensor,
-    block: nn.Module,
+def forward_input_and_compute_mse(
+    inps_q: torch.Tensor,
+    inps_f: torch.Tensor,
+    block_q: nn.Module,
+    block_f: nn.Module,
     kwargs: dict[str, torch.Tensor],
     batch_size: int,
     device: torch.device,
-) -> torch.Tensor:
-    """Overwrite a pinned CPU buffer using separate CUDA HtoD and DtoH streams."""
-    if torch.device(device).type != "cuda" or inps.device.type != "cpu" or not inps.is_pinned():
-        return forward_input(inps, block, kwargs, batch_size, device)
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Forward both pinned CPU buffers in place on CUDA and return float32 MSE."""
+    
+    # fallback for non-CUDA devices
+    if torch.device(device).type != "cuda":
+        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device)
+        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
+        mse = torch.nn.functional.mse_loss(inps_q.float(), inps_f.float()).item()
+        return inps_q, inps_f, mse
+        
     dtoh_stream = torch.cuda.Stream(device=device)
+    squared_error = torch.zeros((), dtype=torch.float32, device=device)
     pli = kwargs.get(_PER_LAYER_INPUTS_KEY)
-    offset = 0
     shared_kv_chunks = {}
-    self_attn = getattr(block, "self_attn", None)
-    stores_shared_kv = getattr(self_attn, "store_full_length_kv", False)
-    for offset, last, (inp_batch,) in _iter_device_batches(
-        (inps,), batch_size, device
-    ):
-        bs = last - offset
+    batch_loader = _iter_device_batches((inps_q, inps_f), batch_size, device)
+
+    for first, last, (inps_q_batch, inps_f_batch) in batch_loader:
+        bs = last - first
         batch_kwargs = expand_kwargs_batch(kwargs, bs)
-        batch_kwargs = prepare_block_kwargs(batch_kwargs, block, pli, offset, bs, device)
-        out = block(inp_batch, **batch_kwargs)
-        out = out[0] if isinstance(out, tuple) else out
-        if stores_shared_kv:
+        batch_kwargs = prepare_block_kwargs(batch_kwargs, block_q, pli, first, bs, device)
+
+        out_q = block_q(inps_q_batch, **batch_kwargs)
+        out_f = block_f(inps_f_batch, **batch_kwargs)
+        
+        out_q = out_q[0] if isinstance(out_q, tuple) else out_q
+        out_f = out_f[0] if isinstance(out_f, tuple) else out_f
+
+        if getattr(getattr(block_f, "self_attn", None), "store_full_length_kv", False):
             for key, value in batch_kwargs[_SHARED_KV_STATES_KEY].items():
                 shared_kv_chunks.setdefault(key, []).append(
                     tuple(v.detach().to("cpu", copy=True) for v in value)
                     if isinstance(value, tuple)
                     else value.detach().to("cpu", copy=True)
                 )
-        # Wait for the computation that produces this batch's output.
+
+        squared_error.add_((out_q.float() - out_f.float()).square().sum())
+        # Wait for the computation that produces this batch's outputs.
         dtoh_stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(dtoh_stream):
-            inps[offset:last].copy_(out, non_blocking=True)
-            out.record_stream(dtoh_stream)
+            inps_q[first:last].copy_(out_q, non_blocking=True)
+            inps_f[first:last].copy_(out_f, non_blocking=True)
+            out_q.record_stream(dtoh_stream)
+            out_f.record_stream(dtoh_stream)
+
+    # Retain the full-precision path's KV states.
     if shared_kv_chunks:
         shared_kv_states = kwargs.get(_SHARED_KV_STATES_KEY)
         if not isinstance(shared_kv_states, UserDict):
@@ -651,7 +668,8 @@ def forward_input_(
             else:
                 shared_kv_states[key] = torch.cat(chunks, dim=0)
     dtoh_stream.synchronize()
-    return inps
+    mse = (squared_error / inps_q.numel()).item()
+    return inps_q, inps_f, mse
 
 
 def backward_input(
