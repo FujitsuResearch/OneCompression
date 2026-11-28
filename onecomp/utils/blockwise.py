@@ -503,42 +503,43 @@ def _iter_device_batches(
     batch_size: int,
     device: str | torch.device,
 ):
-    """Yield device batches, prefetching pinned CPU inputs on a CUDA stream."""
+    """Yield device batches, prefetching one batch only for pinned CUDA inputs."""
     device = torch.device(device)
     n_samples = tensors[0].size(0)
-    if device.type != "cuda" or not torch.cuda.is_available():
+
+    # If not using CUDA or tensors are not pinned, fall back to simple device transfer.
+    if device.type != "cuda" or not all(t.is_pinned() for t in tensors):
         for first in range(0, n_samples, batch_size):
             last = min(first + batch_size, n_samples)
             yield first, last, tuple(t[first:last].to(device) for t in tensors)
         return
 
-    copy_stream = torch.cuda.Stream(device=device)
-    inflight = []
+    comp_stream = torch.cuda.current_stream(device)
+    copy_stream = torch.cuda.Stream(device)
+    comp_done = torch.cuda.Event()
 
-    def enqueue(first: int, last: int):
-        inflight[:] = [item for item in inflight if not item[1].query()]
-        pinned = tuple(t[first:last].pin_memory() for t in tensors)
+    def enqueue(first: int):
+        last = min(first + batch_size, n_samples)
         with torch.cuda.stream(copy_stream):
-            copied = tuple(t.to(device, non_blocking=True) for t in pinned)
+            copied = tuple(t[first:last].to(device, non_blocking=True) for t in tensors)
             ready = torch.cuda.Event()
             ready.record(copy_stream)
-        inflight.append((pinned, ready))
-        return first, last, copied, ready
+        return copied, ready
 
-    current = enqueue(0, min(batch_size, n_samples)) if n_samples else None
-    while current is not None:
-        first, last, copied, ready = current
-        next_first = last
-        next_batch = (
-            enqueue(next_first, min(next_first + batch_size, n_samples))
-            if next_first < n_samples
-            else None
-        )
-        compute_stream = torch.cuda.current_stream(device)
-        compute_stream.wait_event(ready)
+    current = enqueue(0)
+    for first in range(0, n_samples, batch_size):
+        last = min(first + batch_size, n_samples)
+        # Keep the pinned source alive until its transfer has finished.
+        copied, ready = current
+        next_batch = enqueue(last) if last < n_samples else None
+        comp_stream.wait_event(ready)
         for tensor in copied:
-            tensor.record_stream(compute_stream)
+            tensor.record_stream(comp_stream)
         yield first, last, copied
+        if next_batch is not None:
+            # Finish this batch's compute before prefetching two batches ahead.
+            comp_done.record(comp_stream)
+            comp_done.synchronize()
         current = next_batch
     copy_stream.synchronize()
 
