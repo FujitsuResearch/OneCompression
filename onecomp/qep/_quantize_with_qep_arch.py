@@ -34,7 +34,7 @@ from onecomp.utils.blockwise import (
     _PER_LAYER_INPUTS_KEY,
     _iter_device_batches,
     expand_kwargs_batch,
-    forward_input,
+    forward_input_,
     get_blocks_and_inputs,
     move_kwargs_to_device,
     prepare_block_kwargs,
@@ -369,8 +369,11 @@ def run_quantize_with_qep_arch(
     # 1. Prepare transformer blocks and their inputs
     blocks, inps, kwargs = get_blocks_and_inputs(model, model_inputs, batch_size)
 
-    inps_q = inps
-    inps_f = inps.clone()
+    # Allocate pinned CPU buffers for activations if using CUDA
+    should_pinned = torch.device(device).type == "cuda"
+    inps_q = inps.pin_memory() if should_pinned else inps
+    inps_f = torch.empty_like(inps_q, device="cpu", pin_memory=should_pinned)
+    inps_f.copy_(inps_q)
     kwargs = move_kwargs_to_device(kwargs, device)
 
     logger.info("Quantizing the model using %s", quantizer.name)
@@ -405,7 +408,7 @@ def run_quantize_with_qep_arch(
             logger.info("All target layers quantized -- skipping remaining blocks.")
             break
 
-        if block_idx == 0 and torch.device(device).type == "cuda":
+        if block_idx == 1 and torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
             torch.cuda.profiler.start()
 
@@ -481,7 +484,6 @@ def run_quantize_with_qep_arch(
                 ", ".join([quantizer.module_to_name.get(m, "N/A") for m in group_q]),
             )
 
-            torch.cuda.nvtx.range_push("Computing Hessian and cross-term")
             # 3-1. compute hessian and cross-term matrix
             H, delta_hatX, nsamples_arch = compute_hessian_and_crossterm(
                 block_q,
@@ -494,7 +496,6 @@ def run_quantize_with_qep_arch(
                 batch_size,
                 device,
             )
-            torch.cuda.nvtx.range_pop()
 
             # 3-2, For each module in the group, perform weight correction and quantization
             for module in group_q:
@@ -619,8 +620,8 @@ def run_quantize_with_qep_arch(
                     progress.step_complete(name)
 
         # forward input to the next block
-        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device)
-        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
+        inps_q = forward_input_(inps_q, block_q, kwargs, batch_size, device)
+        inps_f = forward_input_(inps_f, block_f, kwargs, batch_size, device)
 
         # Compute MSE between quantized and full-precision block outputs
         mse = F.mse_loss(inps_q.float(), inps_f.float()).item()
@@ -630,7 +631,7 @@ def run_quantize_with_qep_arch(
         block_q.cpu()
         empty_cache(device)
 
-        if block_idx == 0 and torch.device(device).type == "cuda":
+        if block_idx == 1 and torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
             torch.cuda.profiler.stop()
 

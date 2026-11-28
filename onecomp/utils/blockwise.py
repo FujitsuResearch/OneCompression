@@ -600,6 +600,59 @@ def forward_input(
     return torch.cat(next_inps)
 
 
+@torch.no_grad()
+def forward_input_(
+    inps: torch.Tensor,
+    block: nn.Module,
+    kwargs: dict[str, torch.Tensor],
+    batch_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Overwrite a pinned CPU buffer using separate CUDA HtoD and DtoH streams."""
+    if torch.device(device).type != "cuda" or inps.device.type != "cpu" or not inps.is_pinned():
+        return forward_input(inps, block, kwargs, batch_size, device)
+    dtoh_stream = torch.cuda.Stream(device=device)
+    pli = kwargs.get(_PER_LAYER_INPUTS_KEY)
+    offset = 0
+    shared_kv_chunks = {}
+    self_attn = getattr(block, "self_attn", None)
+    stores_shared_kv = getattr(self_attn, "store_full_length_kv", False)
+    for offset, last, (inp_batch,) in _iter_device_batches(
+        (inps,), batch_size, device
+    ):
+        bs = last - offset
+        batch_kwargs = expand_kwargs_batch(kwargs, bs)
+        batch_kwargs = prepare_block_kwargs(batch_kwargs, block, pli, offset, bs, device)
+        out = block(inp_batch, **batch_kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        if stores_shared_kv:
+            for key, value in batch_kwargs[_SHARED_KV_STATES_KEY].items():
+                shared_kv_chunks.setdefault(key, []).append(
+                    tuple(v.detach().to("cpu", copy=True) for v in value)
+                    if isinstance(value, tuple)
+                    else value.detach().to("cpu", copy=True)
+                )
+        # Wait for the computation that produces this batch's output.
+        dtoh_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(dtoh_stream):
+            inps[offset:last].copy_(out, non_blocking=True)
+            out.record_stream(dtoh_stream)
+    if shared_kv_chunks:
+        shared_kv_states = kwargs.get(_SHARED_KV_STATES_KEY)
+        if not isinstance(shared_kv_states, UserDict):
+            shared_kv_states = UserDict()
+            kwargs[_SHARED_KV_STATES_KEY] = shared_kv_states
+        for key, chunks in shared_kv_chunks.items():
+            if isinstance(chunks[0], tuple):
+                shared_kv_states[key] = tuple(
+                    torch.cat([chunk[i] for chunk in chunks], dim=0) for i in range(len(chunks[0]))
+                )
+            else:
+                shared_kv_states[key] = torch.cat(chunks, dim=0)
+    dtoh_stream.synchronize()
+    return inps
+
+
 def backward_input(
     inps: torch.Tensor,
     block: nn.Module,
