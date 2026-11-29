@@ -90,7 +90,7 @@ def collect_activation_stats_blockwise(
     device: torch.device | str | None = None,
     logger: Logger | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor | None]]:
-    """Collect full Gram and curvature matrices via block-wise processing.
+    """Collect the diagonals of the Gram and curvature matrices via block-wise processing.
 
     Each block (and the final norm and lm_head for the curvature) is moved to
     ``device`` only while it is processed. Afterwards its parameters get their
