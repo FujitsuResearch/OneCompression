@@ -9,6 +9,10 @@ import pytest
 import torch
 import transformers
 from torch import nn
+from torch.nn.modules.module import (
+    register_module_buffer_registration_hook,
+    register_module_parameter_registration_hook,
+)
 
 from onecomp.calibration import CalibrationConfig
 from onecomp.quantizer.autobit.activation_stats import (
@@ -19,6 +23,11 @@ from tests.onecomp.fixtures.tiny_llama import make_random_calibration_inputs, ma
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 _DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
+_CONVERSION_FLAGS = [
+    pytest.param(False, False, id="default"),
+    pytest.param(True, False, id="overwrite_params_on_conversion"),
+    pytest.param(False, True, id="swap_params_on_conversion"),
+]
 
 
 @pytest.fixture
@@ -100,15 +109,14 @@ def test_move_temporarily_puts_back_the_original_parameters_when_moving_or_the_b
 
 
 @pytest.mark.usefixtures("restore_module_conversion_flags")
-@pytest.mark.parametrize(
-    "overwrites_params", [False, True], ids=["default", "overwrite_params_on_conversion"]
-)
+@pytest.mark.parametrize(("overwrites_params", "swaps_params"), _CONVERSION_FLAGS)
 @pytest.mark.parametrize("device", _DEVICES)
 def test_move_temporarily_copies_gradients_back_to_the_cpu_when_the_body_raises(
-    device: str, overwrites_params: bool
+    device: str, overwrites_params: bool, swaps_params: bool
 ) -> None:
     """Gradients that a backward in a raising body adds to existing ones end up on the CPU."""
     torch.__future__.set_overwrite_module_params_on_conversion(overwrites_params)
+    torch.__future__.set_swap_module_params_on_conversion(swaps_params)
     module = nn.Linear(4, 4)
     module.bias.grad = torch.ones(4)
 
@@ -120,6 +128,38 @@ def test_move_temporarily_copies_gradients_back_to_the_cpu_when_the_body_raises(
     assert all(param.device.type == "cpu" for param in module.parameters())
     assert torch.equal(module.weight.grad, torch.full((4, 4), 2.0))
     assert torch.equal(module.bias.grad, torch.full((4,), 3.0))
+
+
+@pytest.mark.usefixtures("restore_module_conversion_flags")
+@pytest.mark.parametrize(("overwrites_params", "swaps_params"), _CONVERSION_FLAGS)
+@pytest.mark.parametrize("device", _DEVICES)
+def test_move_temporarily_keeps_the_gradients_when_moving_a_gradient_raises(
+    monkeypatch: pytest.MonkeyPatch, device: str, overwrites_params: bool, swaps_params: bool
+) -> None:
+    """A move that raises at the existing gradient of a Linear's bias leaves it on the bias."""
+    torch.__future__.set_overwrite_module_params_on_conversion(overwrites_params)
+    torch.__future__.set_swap_module_params_on_conversion(swaps_params)
+    module = nn.Linear(4, 4)
+    module.bias.grad = torch.ones(4)
+    bias_grad = module.bias.grad
+    move_tensor = torch.Tensor.to
+
+    def move_tensor_unless_bias_grad(
+        tensor: torch.Tensor, *args: object, **kwargs: object
+    ) -> torch.Tensor:
+        if tensor is bias_grad:
+            raise RuntimeError("moving the gradient failed")
+        return move_tensor(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", move_tensor_unless_bias_grad)
+
+    with pytest.raises(RuntimeError, match="moving the gradient failed"):
+        with _move_temporarily(module, device):
+            pass
+
+    assert all(param.device.type == "cpu" for param in module.parameters())
+    assert module.bias.grad is not None
+    assert torch.equal(module.bias.grad, torch.ones(4))
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -137,6 +177,30 @@ def test_move_temporarily_copies_back_buffers_the_body_replaced_updated_or_added
     assert torch.equal(buffers["cache"], torch.arange(8.0))
     assert buffers["calls"].item() == 1
     assert buffers["last_length"].item() == 8
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_move_temporarily_runs_no_registration_hooks(device: str) -> None:
+    """Moving a BatchNorm1d, which has parameters and buffers, and back calls no global
+    parameter or buffer registration hook, as Module.to() does not."""
+    module = nn.BatchNorm1d(4)
+    registered_names: list[str] = []
+
+    def record_registration(_owner: nn.Module, name: str, _tensor: torch.Tensor) -> None:
+        registered_names.append(name)
+
+    handles = [
+        register_module_parameter_registration_hook(record_registration),
+        register_module_buffer_registration_hook(record_registration),
+    ]
+    try:
+        with _move_temporarily(module, device):
+            pass
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert registered_names == []
 
 
 @requires_cuda

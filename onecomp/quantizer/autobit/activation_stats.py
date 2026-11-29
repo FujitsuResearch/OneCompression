@@ -260,10 +260,12 @@ def _move_temporarily(
     Parameters get their original tensors back. Their gradients, if any, and the
     buffers are copied to the CPU as ``module.cpu()`` does, so a buffer that the body
     replaced or updated is kept. The same happens when moving to ``device`` or the
-    body raises, and the exception propagates. If ``to()`` registers new parameters
-    (the overwrite flag of ``torch.__future__``), a parameter registered twice in
-    ``module`` is moved as two parameters and gets back only the gradient of its
-    later registration, or none if that one has no gradient.
+    body raises, and the exception propagates; if moving fails, the parameters get
+    back the gradients they had before. As with ``module.cpu()``, no registration
+    hooks run. If ``to()`` registers new parameters (the overwrite flag of
+    ``torch.__future__``), a parameter registered twice in ``module`` is moved as two
+    parameters and gets back only the gradient of its later registration, or none if
+    that one has no gradient.
 
     Args:
         module (nn.Module): Module on the CPU whose parameters and buffers are moved.
@@ -274,35 +276,41 @@ def _move_temporarily(
     """
     # Put the original parameters back rather than calling module.cpu(): .cpu() makes new host
     # copies, which turns mmap-backed checkpoint weights into anonymous memory.
+    # Record the gradients too: under the overwrite and swap flags, the registered parameter
+    # has no gradient while to() moves it, so a move that fails there would lose it.
     params = [
-        (owner, name, param, param.data)
+        (owner, name, param, param.data, param.grad)
         for owner in module.modules()
         for name, param in owner.named_parameters(recurse=False, remove_duplicate=False)
     ]
+    moved = False
     try:
         # Inside the try: a move that fails halfway, for example on running out of device
         # memory, would otherwise leave the module split between the devices.
         module.to(device)
+        moved = True
         yield
     finally:
         # Both steps: to() either moves .data of the same Parameter or registers a new one,
         # depending on the devices and torch.__future__ flags.
-        for owner, name, param, original_data in params:
-            # Take the gradient from the parameter registered now rather than from param:
-            # under the overwrite flag, to() registers a new one and the body's backward
-            # fills that one.
-            grad = getattr(owner, name).grad
+        for owner, name, param, original_data, original_grad in params:
+            # After a completed move, take the gradient from the parameter registered now
+            # rather than from param: under the overwrite flag, to() registers a new one and
+            # the body's backward fills that one.
+            grad = owner._parameters[name].grad if moved else original_grad
             param.data = original_data
             # Gradients too, as module.cpu() would: to() moves them with the parameters, and
             # a backward that raised in the body leaves new ones on the device.
             param.grad = None if grad is None else grad.cpu()
-            setattr(owner, name, param)
+            # Into the slot as to() does, not through setattr: setattr runs the global
+            # registration hooks, which may replace the parameter.
+            owner._parameters[name] = param
         # Copy buffers back rather than putting the originals back: forward may replace or
         # update a buffer, such as a rotary cache extended for a longer input together with
-        # the attribute that records its length.
+        # the attribute that records its length. Into the slots, as for the parameters.
         for owner in module.modules():
             for name, buffer in list(owner.named_buffers(recurse=False, remove_duplicate=False)):
-                setattr(owner, name, buffer.cpu())
+                owner._buffers[name] = buffer.cpu()
 
 
 def _make_fwd_hook(key, A_accum, counts):
