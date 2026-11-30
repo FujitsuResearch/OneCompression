@@ -171,7 +171,7 @@ def collect_activation_stats_blockwise(
 
     for block_idx, block in enumerate(blocks):
 
-        with _move_temporarily(block, device):
+        with _move_temporarily(block, device=device):
             hooks = []
             for name, module in block_to_candidates.get(block_idx, []):
                 hooks.append(module.register_forward_hook(_make_fwd_hook(name, a_accum, counts)))
@@ -207,7 +207,7 @@ def collect_activation_stats_blockwise(
         for block_idx in range(len(blocks) - 1, -1, -1):
             block = blocks[block_idx]
 
-            with _move_temporarily(block, device):
+            with _move_temporarily(block, device=device):
                 orig_grad_flags = {}
                 for p in block.parameters():
                     orig_grad_flags[p] = p.requires_grad
@@ -253,22 +253,24 @@ def collect_activation_stats_blockwise(
 
 @contextmanager
 def _move_temporarily(
-    module: nn.Module, device: torch.device | str
+    *modules: nn.Module, device: torch.device | str
 ) -> Generator[None, None, None]:
-    """Move a CPU ``module`` to ``device`` for the ``with`` body, then back to the CPU.
+    """Move CPU ``modules`` to ``device`` for the ``with`` body, then back to the CPU.
 
     Parameters get their original tensors back. Their gradients, if any, and the
     buffers are copied to the CPU as ``module.cpu()`` does, so a buffer that the body
-    replaced or updated is kept. The same happens when moving to ``device`` or the
-    body raises, and the exception propagates; if moving fails, the parameters get
-    back the gradients they had before. As with ``module.cpu()``, no registration
-    hooks run. If ``to()`` registers new parameters (the overwrite flag of
-    ``torch.__future__``), a parameter registered twice in ``module`` is moved as two
-    parameters and gets back only the gradient of its later registration, or none if
-    that one has no gradient.
+    replaced, updated or added, also in a submodule that it added, is kept. Parameters
+    that the body registers are left as the body left them. The same happens when
+    moving to ``device`` or the body raises, and the exception propagates; if moving
+    fails, the parameters get back the gradients they had before. The parameters of all
+    ``modules`` are recorded before any of them moves, so a parameter or submodule that
+    they share is put back too. As with ``module.cpu()``, no registration hooks run. If
+    ``to()`` registers new parameters (the overwrite flag of ``torch.__future__``), a
+    parameter registered twice in ``modules`` is moved as two parameters and gets back
+    only the gradient of its later registration, or none if that one has no gradient.
 
     Args:
-        module (nn.Module): Module on the CPU whose parameters and buffers are moved.
+        *modules (nn.Module): Modules on the CPU whose parameters and buffers are moved.
         device (torch.device | str): Device for the body.
 
     Yields:
@@ -278,16 +280,19 @@ def _move_temporarily(
     # copies, which turns mmap-backed checkpoint weights into anonymous memory.
     # Record the gradients too: under the overwrite and swap flags, the registered parameter
     # has no gradient while to() moves it, so a move that fails there would lose it.
+    # The owners of all the modules before any of them moves: recorded after another module
+    # has moved, a parameter that they share would already be on the device.
     params = [
         (owner, name, param, param.data, param.grad)
-        for owner in module.modules()
+        for owner in _list_unique_submodules(modules)
         for name, param in owner.named_parameters(recurse=False, remove_duplicate=False)
     ]
     moved = False
     try:
         # Inside the try: a move that fails halfway, for example on running out of device
-        # memory, would otherwise leave the module split between the devices.
-        module.to(device)
+        # memory, would otherwise leave the modules split between the devices.
+        for module in modules:
+            module.to(device)
         moved = True
         yield
     finally:
@@ -307,10 +312,17 @@ def _move_temporarily(
             owner._parameters[name] = param
         # Copy buffers back rather than putting the originals back: forward may replace or
         # update a buffer, such as a rotary cache extended for a longer input together with
-        # the attribute that records its length. Into the slots, as for the parameters.
-        for owner in module.modules():
+        # the attribute that records its length. Into the slots, as for the parameters. The
+        # submodules are listed again rather than reused from before the move: forward may add
+        # one that holds buffers.
+        for owner in _list_unique_submodules(modules):
             for name, buffer in list(owner.named_buffers(recurse=False, remove_duplicate=False)):
                 owner._buffers[name] = buffer.cpu()
+
+
+def _list_unique_submodules(modules: tuple[nn.Module, ...]) -> list[nn.Module]:
+    """Return ``modules`` and their submodules, each once, in ``Module.modules()`` order."""
+    return list(dict.fromkeys(submodule for module in modules for submodule in module.modules()))
 
 
 def _make_fwd_hook(key, A_accum, counts):
@@ -356,7 +368,9 @@ def _compute_loss_grad(
     """
     all_grads = []
 
-    with _move_temporarily(norm, device), _move_temporarily(lm_head, device):
+    # One call for both: separate calls would record a parameter that they share after the
+    # first move, and an nn.ModuleList of both would run the global module registration hooks.
+    with _move_temporarily(norm, lm_head, device=device):
         for i in range(final_hidden.shape[0]):
             out_i = final_hidden[i : i + 1].to(device)
             out_i = out_i.detach().requires_grad_(True)

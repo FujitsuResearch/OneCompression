@@ -3,7 +3,8 @@
 Copyright 2025-2026 Fujitsu Ltd.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -11,11 +12,13 @@ import transformers
 from torch import nn
 from torch.nn.modules.module import (
     register_module_buffer_registration_hook,
+    register_module_module_registration_hook,
     register_module_parameter_registration_hook,
 )
 
 from onecomp.calibration import CalibrationConfig
 from onecomp.quantizer.autobit.activation_stats import (
+    _compute_loss_grad,
     _move_temporarily,
     collect_activation_stats_blockwise,
 )
@@ -70,7 +73,29 @@ class _BufferUpdatingModule(nn.Module):
             self.cached_len = length
         self.calls.add_(1)
         self.register_buffer("last_length", torch.tensor(float(length), device=device))
+        holder = nn.Module()
+        holder.register_buffer("value", torch.tensor(float(length), device=device))
+        self.holder = holder
         return self.cache[:length]
+
+
+@contextmanager
+def _record_registrations() -> Generator[list[str], None, None]:
+    registered_names: list[str] = []
+
+    def record(_owner: nn.Module, name: str, _value: nn.Module | torch.Tensor) -> None:
+        registered_names.append(name)
+
+    handles = [
+        register_module_module_registration_hook(record),
+        register_module_parameter_registration_hook(record),
+        register_module_buffer_registration_hook(record),
+    ]
+    try:
+        yield registered_names
+    finally:
+        for handle in handles:
+            handle.remove()
 
 
 def _list_registered_parameters(module: nn.Module) -> dict[tuple[str, str], nn.Parameter]:
@@ -98,7 +123,7 @@ def test_move_temporarily_puts_back_the_original_parameters_when_moving_or_the_b
     state_dict_keys = set(module.state_dict())
 
     with pytest.raises(RuntimeError, match=f"{fails_in} failed"):
-        with _move_temporarily(module, "meta"):
+        with _move_temporarily(module, device="meta"):
             assert all(param.is_meta for param in _list_registered_parameters(module).values())
             raise RuntimeError("body failed")
 
@@ -121,7 +146,7 @@ def test_move_temporarily_copies_gradients_back_to_the_cpu_when_the_body_raises(
     module.bias.grad = torch.ones(4)
 
     with pytest.raises(RuntimeError, match="body failed"):
-        with _move_temporarily(module, device):
+        with _move_temporarily(module, device=device):
             module(torch.ones(2, 4, device=device)).sum().backward()
             raise RuntimeError("body failed")
 
@@ -154,7 +179,7 @@ def test_move_temporarily_keeps_the_gradients_when_moving_a_gradient_raises(
     monkeypatch.setattr(torch.Tensor, "to", move_tensor_unless_bias_grad)
 
     with pytest.raises(RuntimeError, match="moving the gradient failed"):
-        with _move_temporarily(module, device):
+        with _move_temporarily(module, device=device):
             pass
 
     assert all(param.device.type == "cpu" for param in module.parameters())
@@ -166,10 +191,11 @@ def test_move_temporarily_keeps_the_gradients_when_moving_a_gradient_raises(
 def test_move_temporarily_copies_back_buffers_the_body_replaced_updated_or_added(
     device: str,
 ) -> None:
-    """Buffers that the forward pass replaces, updates or adds are kept, on the CPU."""
+    """Buffers that the forward pass replaces, updates or adds, also in a submodule that it
+    adds, are kept, on the CPU."""
     module = _BufferUpdatingModule()
 
-    with _move_temporarily(module, device):
+    with _move_temporarily(module, device=device):
         module(8)
 
     buffers = dict(module.named_buffers())
@@ -177,28 +203,53 @@ def test_move_temporarily_copies_back_buffers_the_body_replaced_updated_or_added
     assert torch.equal(buffers["cache"], torch.arange(8.0))
     assert buffers["calls"].item() == 1
     assert buffers["last_length"].item() == 8
+    assert buffers["holder.value"].item() == 8
 
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_move_temporarily_runs_no_registration_hooks(device: str) -> None:
     """Moving a BatchNorm1d, which has parameters and buffers, and back calls no global
-    parameter or buffer registration hook, as Module.to() does not."""
+    module, parameter or buffer registration hook, as Module.to() does not."""
     module = nn.BatchNorm1d(4)
-    registered_names: list[str] = []
 
-    def record_registration(_owner: nn.Module, name: str, _tensor: torch.Tensor) -> None:
-        registered_names.append(name)
-
-    handles = [
-        register_module_parameter_registration_hook(record_registration),
-        register_module_buffer_registration_hook(record_registration),
-    ]
-    try:
-        with _move_temporarily(module, device):
+    with _record_registrations() as registered_names:
+        with _move_temporarily(module, device=device):
             pass
-    finally:
-        for handle in handles:
-            handle.remove()
+
+    assert registered_names == []
+
+
+@requires_cuda
+def test_compute_loss_grad_puts_back_a_norm_that_lm_head_also_holds() -> None:
+    """With an lm_head that holds the final norm and a norm weight that already has a
+    gradient, the loss gradient comes back and the norm keeps its CPU weight and gradient."""
+    torch.manual_seed(0)
+    norm = nn.LayerNorm(8)
+    lm_head = nn.Sequential(norm, nn.Linear(8, 16))
+    norm.weight.grad = torch.ones(8)
+    norm_weight = norm.weight
+
+    loss_grad = _compute_loss_grad(
+        torch.randn(2, 5, 8), norm, lm_head, torch.randint(0, 16, (2, 5)), "cuda"
+    )
+
+    assert loss_grad.shape == (2, 5, 8)
+    assert loss_grad.device.type == "cpu"
+    assert norm.weight is norm_weight
+    assert all(param.device.type == "cpu" for param in lm_head.parameters())
+    assert torch.equal(norm.weight.grad, torch.ones(8))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_compute_loss_grad_runs_no_registration_hooks(device: str) -> None:
+    """Computing the loss gradient through a LayerNorm and a Linear calls no global
+    module, parameter or buffer registration hook."""
+    norm, lm_head = nn.LayerNorm(8), nn.Linear(8, 16)
+
+    with _record_registrations() as registered_names:
+        _compute_loss_grad(
+            torch.randn(2, 5, 8), norm, lm_head, torch.randint(0, 16, (2, 5)), device
+        )
 
     assert registered_names == []
 
