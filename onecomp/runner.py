@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 
 from .__version__ import __version__
-from .calibration import CalibrationConfig, prepare_calibration_dataset
+from .calibration import CalibrationConfig, prepare_calibration_dataset, prepare_diffusion_calibration_dataset
 from .log import setup_logger
 from .lpcd import LPCDConfig
 from .model_config import ModelConfig
@@ -360,6 +360,38 @@ class Runner:
                         f"{label} ({type(q).__name__}) is not supported on MPS device. "
                         "Only GPTQ quantization supports MPS."
                     )
+
+        #
+        if self.model_config.diffusion:
+            if self.quantizers is not None:
+                for i, q in enumerate(self.quantizers):
+                    if not isinstance(q, GPTQ):
+                        raise ValueError(
+                            f"quantizers[{i}] ({type(q).__name__}) is not supported for diffusion models. "
+                            "Only GPTQ quantization is supported."
+                        )
+                    elif q.wbits < 3:
+                        raise ValueError(
+                            "Diffusion models require 3-bit quantization."
+                        )
+            elif not isinstance(self.quantizer, GPTQ):
+                raise ValueError(
+                    "Diffusion models require GPTQ quantization."
+                )
+            else:
+                if self.quantizer.wbits < 3:
+                    raise ValueError(
+                        "Diffusion models require 3-bit quantization."
+                    )
+
+            if self.qep:
+                raise ValueError(
+                    "QEP is not supported for diffusion models."
+                )
+            if self.lpcd_config is not None:
+                raise ValueError(
+                    "LPCD is not supported for diffusion models."
+                )
 
     def _exclude_moe_router_if_needed(self):
         """Exclude MoE router and shared-expert-gate layers from quantization.
@@ -940,6 +972,15 @@ class Runner:
                 - "attention_mask": tensor of shape (num_chunks, max_length)
         """
         tokenizer = self.model_config.load_tokenizer()
+
+        if self.model_config.diffusion:
+            return prepare_diffusion_calibration_dataset(
+                tokenizer=tokenizer,
+                device=device,
+                calibration_config=self.calibration_config,
+                logger=self.logger,
+                model=model,
+            )
 
         return prepare_calibration_dataset(
             tokenizer=tokenizer,
