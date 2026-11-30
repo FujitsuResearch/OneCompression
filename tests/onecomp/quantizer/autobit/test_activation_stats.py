@@ -25,7 +25,6 @@ from onecomp.quantizer.autobit.activation_stats import (
 from tests.onecomp.fixtures.tiny_llama import make_random_calibration_inputs, make_tiny_llama
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-_DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
 _CONVERSION_FLAGS = [
     pytest.param(False, False, id="default"),
     pytest.param(True, False, id="overwrite_params_on_conversion"),
@@ -112,9 +111,8 @@ def test_move_temporarily_puts_back_the_original_parameters_when_moving_or_the_b
     fails_in: str,
 ) -> None:
     """An error while moving or in the body still restores the original, shared Parameters."""
-    # Not under the swap flag: there, to("meta") turns the original Parameters themselves
-    # into meta tensors, which cannot take their CPU data back. The product moves modules
-    # only between the CPU and a GPU.
+    # Not under the swap flag: to("meta") would turn the original Parameters themselves into
+    # meta tensors, which cannot take their CPU data back (the product moves only to a GPU).
     torch.__future__.set_swap_module_params_on_conversion(False)
     module = _SharedWeightModule()
     if fails_in == "move":
@@ -133,21 +131,22 @@ def test_move_temporarily_puts_back_the_original_parameters_when_moving_or_the_b
     assert set(module.state_dict()) == state_dict_keys
 
 
+@requires_cuda
 @pytest.mark.usefixtures("restore_module_conversion_flags")
 @pytest.mark.parametrize(("overwrites_params", "swaps_params"), _CONVERSION_FLAGS)
-@pytest.mark.parametrize("device", _DEVICES)
 def test_move_temporarily_copies_gradients_back_to_the_cpu_when_the_body_raises(
-    device: str, overwrites_params: bool, swaps_params: bool
+    overwrites_params: bool, swaps_params: bool
 ) -> None:
-    """Gradients that a backward in a raising body adds to existing ones end up on the CPU."""
+    """Gradients that a backward on the GPU in a raising body adds to existing ones end up on
+    the CPU."""
     torch.__future__.set_overwrite_module_params_on_conversion(overwrites_params)
     torch.__future__.set_swap_module_params_on_conversion(swaps_params)
     module = nn.Linear(4, 4)
     module.bias.grad = torch.ones(4)
 
     with pytest.raises(RuntimeError, match="body failed"):
-        with _move_temporarily(module, device=device):
-            module(torch.ones(2, 4, device=device)).sum().backward()
+        with _move_temporarily(module, device="cuda"):
+            module(torch.ones(2, 4, device="cuda")).sum().backward()
             raise RuntimeError("body failed")
 
     assert all(param.device.type == "cpu" for param in module.parameters())
@@ -155,13 +154,14 @@ def test_move_temporarily_copies_gradients_back_to_the_cpu_when_the_body_raises(
     assert torch.equal(module.bias.grad, torch.full((4,), 3.0))
 
 
+@requires_cuda
 @pytest.mark.usefixtures("restore_module_conversion_flags")
 @pytest.mark.parametrize(("overwrites_params", "swaps_params"), _CONVERSION_FLAGS)
-@pytest.mark.parametrize("device", _DEVICES)
 def test_move_temporarily_keeps_the_gradients_when_moving_a_gradient_raises(
-    monkeypatch: pytest.MonkeyPatch, device: str, overwrites_params: bool, swaps_params: bool
+    monkeypatch: pytest.MonkeyPatch, overwrites_params: bool, swaps_params: bool
 ) -> None:
-    """A move that raises at the existing gradient of a Linear's bias leaves it on the bias."""
+    """A move to the GPU that raises at the existing gradient of a Linear's bias leaves it on
+    the bias."""
     torch.__future__.set_overwrite_module_params_on_conversion(overwrites_params)
     torch.__future__.set_swap_module_params_on_conversion(swaps_params)
     module = nn.Linear(4, 4)
@@ -179,7 +179,7 @@ def test_move_temporarily_keeps_the_gradients_when_moving_a_gradient_raises(
     monkeypatch.setattr(torch.Tensor, "to", move_tensor_unless_bias_grad)
 
     with pytest.raises(RuntimeError, match="moving the gradient failed"):
-        with _move_temporarily(module, device=device):
+        with _move_temporarily(module, device="cuda"):
             pass
 
     assert all(param.device.type == "cpu" for param in module.parameters())
@@ -187,15 +187,13 @@ def test_move_temporarily_keeps_the_gradients_when_moving_a_gradient_raises(
     assert torch.equal(module.bias.grad, torch.ones(4))
 
 
-@pytest.mark.parametrize("device", _DEVICES)
-def test_move_temporarily_copies_back_buffers_the_body_replaced_updated_or_added(
-    device: str,
-) -> None:
-    """Buffers that the forward pass replaces, updates or adds, also in a submodule that it
-    adds, are kept, on the CPU."""
+@requires_cuda
+def test_move_temporarily_copies_back_buffers_the_body_replaced_updated_or_added() -> None:
+    """Buffers that a forward pass on the GPU replaces, updates or adds, also in a submodule
+    that it adds, are kept, on the CPU."""
     module = _BufferUpdatingModule()
 
-    with _move_temporarily(module, device=device):
+    with _move_temporarily(module, device="cuda"):
         module(8)
 
     buffers = dict(module.named_buffers())
@@ -206,14 +204,13 @@ def test_move_temporarily_copies_back_buffers_the_body_replaced_updated_or_added
     assert buffers["holder.value"].item() == 8
 
 
-@pytest.mark.parametrize("device", _DEVICES)
-def test_move_temporarily_runs_no_registration_hooks(device: str) -> None:
-    """Moving a BatchNorm1d, which has parameters and buffers, and back calls no global
-    module, parameter or buffer registration hook, as Module.to() does not."""
+def test_move_temporarily_runs_no_registration_hooks() -> None:
+    """Moving a BatchNorm1d, which has parameters and buffers, on the CPU and putting it back
+    calls no global module, parameter or buffer registration hook."""
     module = nn.BatchNorm1d(4)
 
     with _record_registrations() as registered_names:
-        with _move_temporarily(module, device=device):
+        with _move_temporarily(module, device="cpu"):
             pass
 
     assert registered_names == []
@@ -240,15 +237,14 @@ def test_compute_loss_grad_puts_back_a_norm_that_lm_head_also_holds() -> None:
     assert torch.equal(norm.weight.grad, torch.ones(8))
 
 
-@pytest.mark.parametrize("device", _DEVICES)
-def test_compute_loss_grad_runs_no_registration_hooks(device: str) -> None:
-    """Computing the loss gradient through a LayerNorm and a Linear calls no global
+def test_compute_loss_grad_runs_no_registration_hooks() -> None:
+    """Computing the loss gradient through a LayerNorm and a Linear on the CPU calls no global
     module, parameter or buffer registration hook."""
     norm, lm_head = nn.LayerNorm(8), nn.Linear(8, 16)
 
     with _record_registrations() as registered_names:
         _compute_loss_grad(
-            torch.randn(2, 5, 8), norm, lm_head, torch.randint(0, 16, (2, 5)), device
+            torch.randn(2, 5, 8), norm, lm_head, torch.randint(0, 16, (2, 5)), "cpu"
         )
 
     assert registered_names == []

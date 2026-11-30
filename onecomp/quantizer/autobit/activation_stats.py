@@ -92,11 +92,9 @@ def collect_activation_stats_blockwise(
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor | None]]:
     """Collect the diagonals of the Gram and curvature matrices via block-wise processing.
 
-    Each block (and the final norm and lm_head for the curvature) is moved to
-    ``device`` only while it is processed. Afterwards its parameters get their
-    original CPU tensors back and its buffers and any parameter gradients are
-    copied back to the CPU, so a model loaded on the CPU keeps its weights where
-    they were.
+    Each block, and the final norm and lm_head for the curvature, is on ``device`` only
+    while it is processed. For a model loaded on the CPU, the parameters then hold their
+    original CPU tensors again.
 
     Args:
         model (nn.Module): Causal LM to collect statistics for.
@@ -257,31 +255,23 @@ def _move_temporarily(
 ) -> Generator[None, None, None]:
     """Move CPU ``modules`` to ``device`` for the ``with`` body, then back to the CPU.
 
-    Parameters get their original tensors back. Their gradients, if any, and the
-    buffers are copied to the CPU as ``module.cpu()`` does, so a buffer that the body
-    replaced, updated or added, also in a submodule that it added, is kept. Parameters
-    that the body registers are left as the body left them. The same happens when
-    moving to ``device`` or the body raises, and the exception propagates; if moving
-    fails, the parameters get back the gradients they had before. The parameters of all
-    ``modules`` are recorded before any of them moves, so a parameter or submodule that
-    they share is put back too. As with ``module.cpu()``, no registration hooks run. If
-    ``to()`` registers new parameters (the overwrite flag of ``torch.__future__``), a
-    parameter registered twice in ``modules`` is moved as two parameters and gets back
-    only the gradient of its later registration, or none if that one has no gradient.
+    Parameters get their original tensors back, and gradients and buffers are copied
+    back as ``module.cpu()`` does, so buffers that the body replaced, updated or added
+    are kept. This also happens when moving or the body raises; the exception
+    propagates. A parameter or submodule that ``modules`` share is put back too, and no
+    registration hooks run. Parameters that the body registers are left as they are.
 
     Args:
-        *modules (nn.Module): Modules on the CPU whose parameters and buffers are moved.
+        *modules (nn.Module): Modules on the CPU.
         device (torch.device | str): Device for the body.
 
     Yields:
         None
     """
-    # Put the original parameters back rather than calling module.cpu(): .cpu() makes new host
-    # copies, which turns mmap-backed checkpoint weights into anonymous memory.
-    # Record the gradients too: under the overwrite and swap flags, the registered parameter
-    # has no gradient while to() moves it, so a move that fails there would lose it.
-    # The owners of all the modules before any of them moves: recorded after another module
-    # has moved, a parameter that they share would already be on the device.
+    # Not module.cpu(): it makes new host copies, turning mmap-backed weights into anonymous
+    # memory. Everything is recorded before any module moves, or a parameter shared by two of
+    # them would be recorded on the device. Gradients too: under the overwrite and swap flags,
+    # a move that fails at a gradient leaves the registered parameter without it.
     params = [
         (owner, name, param, param.data, param.grad)
         for owner in _list_unique_submodules(modules)
@@ -289,32 +279,25 @@ def _move_temporarily(
     ]
     moved = False
     try:
-        # Inside the try: a move that fails halfway, for example on running out of device
-        # memory, would otherwise leave the modules split between the devices.
+        # Inside the try: a move that fails halfway would leave the modules split between the
+        # devices.
         for module in modules:
             module.to(device)
         moved = True
         yield
     finally:
-        # Both steps: to() either moves .data of the same Parameter or registers a new one,
-        # depending on the devices and torch.__future__ flags.
         for owner, name, param, original_data, original_grad in params:
-            # After a completed move, take the gradient from the parameter registered now
-            # rather than from param: under the overwrite flag, to() registers a new one and
-            # the body's backward fills that one.
+            # Not param.grad after a move: under the overwrite flag, to() registers a new
+            # parameter, and the body's backward fills that one.
             grad = owner._parameters[name].grad if moved else original_grad
             param.data = original_data
-            # Gradients too, as module.cpu() would: to() moves them with the parameters, and
-            # a backward that raised in the body leaves new ones on the device.
             param.grad = None if grad is None else grad.cpu()
-            # Into the slot as to() does, not through setattr: setattr runs the global
-            # registration hooks, which may replace the parameter.
+            # Not setattr: it runs the global registration hooks, which may replace the
+            # parameter.
             owner._parameters[name] = param
-        # Copy buffers back rather than putting the originals back: forward may replace or
-        # update a buffer, such as a rotary cache extended for a longer input together with
-        # the attribute that records its length. Into the slots, as for the parameters. The
-        # submodules are listed again rather than reused from before the move: forward may add
-        # one that holds buffers.
+        # Copies, not the original buffers: forward may replace or update one, such as a rotary
+        # cache extended for a longer input along with its recorded length. Listed again:
+        # forward may add a submodule that holds buffers.
         for owner in _list_unique_submodules(modules):
             for name, buffer in list(owner.named_buffers(recurse=False, remove_duplicate=False)):
                 owner._buffers[name] = buffer.cpu()
