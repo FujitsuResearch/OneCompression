@@ -169,9 +169,10 @@ runner.save_quantized_model("./output/quantized")
 
 !!! note "vLLM serving is method-specific"
     `save_quantized_model()` produces a model loadable by the OneComp loader for any
-    quantizer that supports saving (see the table below). vLLM serving, however, is only
-    available for methods with a vLLM plugin -- currently `dbf` and `mixed_gptq`. See
-    [vLLM Inference](vllm-inference.md) for the supported methods.
+    quantizer that supports saving (see the table below). vLLM serving is available for
+    `gptq` checkpoints through vLLM's built-in GPTQ plugin and for `dbf` and
+    `mixed_gptq` checkpoints through OneComp plugins. See [vLLM Inference](vllm-inference.md)
+    for bit-width and model-specific restrictions.
 
 !!! note "Quantizer feature support"
     `save_quantized_model()`, `create_quantized_model()`, and quantized-model PPL/ACC evaluation
@@ -216,6 +217,8 @@ runner.run()
 ```
 
 See [QEP Algorithm](../algorithms/qep.md) for the theory behind QEP.
+The original method is described in
+[Arai & Ichikawa, NeurIPS 2025](https://openreview.net/forum?id=a3l3K9khbL).
 
 ## Enabling LPCD
 
@@ -249,3 +252,5 @@ runner.run()
     `enable_ud` for stronger but slower refinement.
 
 See [LPCD](../algorithms/lpcd.md) for the algorithm details.
+The original method is described in
+[Ichikawa et al., 2025](https://arxiv.org/abs/2512.01546).
