@@ -70,10 +70,11 @@ transformer block at a time to `QEPConfig.device`. Host memory holds:
   concatenation while it runs.
 - **The quantization results.**
 
-If any transformer blocks share parameters or buffers, every processed block stays in
-host memory instead of being released, and so does each block that holds PyTorch
-quantized tensors, which cannot be moved to the meta device. When `QEPConfig.device` is
-a GPU, these blocks are copied back from it into anonymous memory.
+If any transformer blocks share submodules, parameters or buffers, every processed block
+stays in host memory instead of being released, and so does each block that holds
+PyTorch quantized, named or MKLDNN tensors or nested tensors with the strided layout,
+which cannot be moved to the meta device. When `QEPConfig.device` is a GPU, these blocks
+are copied back from it into anonymous memory.
 
 Models that pass extra per-sample inputs to the blocks need more memory, on the host and
 on `QEPConfig.device`. For Gemma 4 E2B and E4B, the per-layer inputs are
