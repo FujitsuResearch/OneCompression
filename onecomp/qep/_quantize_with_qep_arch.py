@@ -32,7 +32,7 @@ from onecomp.quantizer.rtn.rtn_impl import run_rtn
 from onecomp.utils.blockwise import (
     _PER_LAYER_INPUTS_KEY,
     block_holds_quantized_tensors,
-    blocks_share_tensors,
+    blocks_share_submodules_or_tensors,
     expand_kwargs_batch,
     forward_input,
     get_blocks_and_inputs,
@@ -376,7 +376,7 @@ def run_quantize_with_qep_arch(
 
     Processed transformer blocks of the loaded model are released to the meta
     device, except that every processed block is copied back to the CPU if blocks
-    share parameters or buffers, and so is each block that holds PyTorch
+    share submodules, parameters or buffers, and so is each block that holds PyTorch
     quantized tensors. A caller that holds the model finds the released blocks on
     the meta device after this call.
 
@@ -415,14 +415,15 @@ def run_quantize_with_qep_arch(
     inps_f = inps_q.clone()
     kwargs = move_kwargs_to_device(kwargs, device)
 
-    # Copy processed blocks back instead when blocks share tensors: a shared submodule moved to
-    # meta with its first block would leave the later blocks without its data, and so would a
-    # shared parameter under torch.__future__.set_swap_module_params_on_conversion(True).
-    should_release_processed_blocks = not blocks_share_tensors(blocks)
+    # Copy processed blocks back instead when blocks share a submodule or tensors: a shared
+    # submodule moved to meta with its first block would leave the later blocks without its
+    # data, also one that registers its tensors only in its forward pass, and so would a shared
+    # parameter under torch.__future__.set_swap_module_params_on_conversion(True).
+    should_release_processed_blocks = not blocks_share_submodules_or_tensors(blocks)
     if not should_release_processed_blocks:
         logger.info(
-            "Transformer blocks share parameters or buffers, so processed blocks are copied "
-            "back to the CPU instead of being released to the meta device."
+            "Transformer blocks share submodules, parameters or buffers, so processed blocks "
+            "are copied back to the CPU instead of being released to the meta device."
         )
 
     logger.info("Quantizing the model using %s", quantizer.name)

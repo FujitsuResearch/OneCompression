@@ -285,22 +285,26 @@ def get_blocks_and_inputs(
     return (blocks, inps, kwargs)
 
 
-def blocks_share_tensors(blocks: nn.ModuleList) -> bool:
-    """Return whether a parameter or buffer is registered in more than one block.
+def blocks_share_submodules_or_tensors(blocks: nn.ModuleList) -> bool:
+    """Return whether a submodule, parameter or buffer is registered in more than one block.
 
     Args:
         blocks (nn.ModuleList): Transformer blocks.
 
     Returns:
-        bool: True if the same parameter or buffer object belongs to two or more blocks,
-        for example because the blocks share a submodule.
+        bool: True if the same submodule, parameter or buffer object belongs to two or more
+        blocks. A shared submodule counts even while it holds no tensors, such as one that
+        registers its buffers only in its first forward pass.
     """
-    seen_tensor_ids: set[int] = set()
+    seen_ids: set[int] = set()
     for block in blocks:
-        tensor_ids = {id(tensor) for tensor in (*block.parameters(), *block.buffers())}
-        if not seen_tensor_ids.isdisjoint(tensor_ids):
+        block_ids = {
+            id(module_or_tensor)
+            for module_or_tensor in (*block.modules(), *block.parameters(), *block.buffers())
+        }
+        if not seen_ids.isdisjoint(block_ids):
             return True
-        seen_tensor_ids |= tensor_ids
+        seen_ids |= block_ids
     return False
 
 

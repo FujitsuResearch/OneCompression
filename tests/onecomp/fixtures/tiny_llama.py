@@ -1,6 +1,7 @@
 """Tiny randomly initialized Llama, the stand-ins that run block-wise quantization
-on it without downloads (model config and calibration inputs), and a probe of when
-its first block is released.
+on it without downloads (model config and calibration inputs), a probe of when
+its first block is released, and a submodule that its blocks can share and that
+registers its buffer only in its first forward pass.
 
 Copyright 2025-2026 Fujitsu Ltd.
 """
@@ -70,3 +71,42 @@ def record_first_block_on_meta_when_second_block_runs(layers: torch.nn.ModuleLis
 
     layers[1].register_forward_pre_hook(record_first_block_state)
     return first_block_on_meta
+
+
+class LazyOffset(torch.nn.Module):
+    """Adds a constant to its input; registers the constant as a buffer in its first forward."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("offset", None)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Return ``hidden_states`` plus 0.01, creating ``offset`` on their device first."""
+        if self.offset is None:
+            self.offset = torch.full(
+                hidden_states.shape[-1:],
+                0.01,
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+        return hidden_states + self.offset
+
+
+def share_lazy_offset(layers: torch.nn.ModuleList) -> LazyOffset:
+    """Register one ``LazyOffset`` in every block and apply it to the block input.
+
+    Args:
+        layers (torch.nn.ModuleList): Transformer blocks.
+
+    Returns:
+        LazyOffset: The shared submodule, whose ``offset`` is None until a block first runs.
+    """
+    lazy_offset = LazyOffset()
+    for layer in layers:
+        layer.lazy_offset = lazy_offset
+        layer.register_forward_pre_hook(_add_lazy_offset, with_kwargs=True)
+    return lazy_offset
+
+
+def _add_lazy_offset(block: torch.nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    return (block.lazy_offset(args[0]), *args[1:]), kwargs

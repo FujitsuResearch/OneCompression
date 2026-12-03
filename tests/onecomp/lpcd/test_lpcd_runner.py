@@ -32,6 +32,7 @@ from tests.onecomp.fixtures.tiny_llama import (
     make_random_calibration_inputs,
     make_tiny_llama,
     record_first_block_on_meta_when_second_block_runs,
+    share_lazy_offset,
 )
 
 MODEL_ID = "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T"
@@ -286,6 +287,31 @@ def test_processed_blocks_are_copied_back_when_blocks_share_a_submodule(
         calibration_config=None,
     )
 
+    assert all(t.device.type == "cpu" for t in [*layers.parameters(), *layers.buffers()])
+
+
+def test_processed_blocks_are_copied_back_when_a_shared_submodule_registers_a_buffer_in_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a submodule shared by the blocks that holds no tensors until its first forward
+    pass, LPCD copies the processed blocks and that submodule's buffer back to the CPU."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    lazy_offset = share_lazy_offset(layers)
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    assert lazy_offset.offset.device.type == "cpu"
     assert all(t.device.type == "cpu" for t in [*layers.parameters(), *layers.buffers()])
 
 

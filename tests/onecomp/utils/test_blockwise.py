@@ -24,13 +24,14 @@ from onecomp.utils.blockwise import (
     _create_linear_attention_mask,
     _get_block_layer_type,
     block_holds_quantized_tensors,
-    blocks_share_tensors,
+    blocks_share_submodules_or_tensors,
     expand_kwargs_batch,
     forward_input,
     get_blocks_and_inputs,
     move_kwargs_to_device,
     prepare_block_kwargs,
 )
+from tests.onecomp.fixtures.tiny_llama import LazyOffset
 
 # ---------------------------------------------------------------------------
 # _get_block_layer_type
@@ -799,6 +800,8 @@ def _make_two_blocks_sharing(shared: str | None) -> nn.ModuleList:
     blocks = nn.ModuleList([_BlockWithBuffer(), _BlockWithBuffer()])
     if shared == "submodule":
         blocks[1].linear = blocks[0].linear
+    elif shared == "submodule_without_tensors":
+        blocks[0].lazy_offset = blocks[1].lazy_offset = LazyOffset()
     elif shared == "parameter":
         blocks[1].linear.weight = blocks[0].linear.weight
     elif shared == "buffer":
@@ -806,15 +809,20 @@ def _make_two_blocks_sharing(shared: str | None) -> nn.ModuleList:
     return blocks
 
 
-@pytest.mark.parametrize("shared", ["submodule", "parameter", "buffer"])
-def test_blocks_share_tensors_is_true_when_two_blocks_hold_the_same_tensor(shared: str) -> None:
-    """A submodule, a parameter or a buffer held by two blocks counts as shared."""
-    assert blocks_share_tensors(_make_two_blocks_sharing(shared))
+@pytest.mark.parametrize(
+    "shared", ["submodule", "submodule_without_tensors", "parameter", "buffer"]
+)
+def test_blocks_share_submodules_or_tensors_is_true_when_two_blocks_hold_the_same_object(
+    shared: str,
+) -> None:
+    """A submodule, also one whose buffer is still None, a parameter or a buffer held by two
+    blocks counts as shared."""
+    assert blocks_share_submodules_or_tensors(_make_two_blocks_sharing(shared))
 
 
-def test_blocks_share_tensors_is_false_for_blocks_with_their_own_tensors() -> None:
-    """Two blocks of the same class, each with its own tensors, share nothing."""
-    assert not blocks_share_tensors(_make_two_blocks_sharing(None))
+def test_blocks_share_submodules_or_tensors_is_false_for_blocks_with_their_own() -> None:
+    """Two blocks of the same class, each with its own submodules and tensors, share nothing."""
+    assert not blocks_share_submodules_or_tensors(_make_two_blocks_sharing(None))
 
 
 @pytest.mark.parametrize("registered_as", ["buffer", "parameter"])
