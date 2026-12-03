@@ -308,20 +308,30 @@ def blocks_share_submodules_or_tensors(blocks: nn.ModuleList) -> bool:
     return False
 
 
-def block_holds_quantized_tensors(block: nn.Module) -> bool:
-    """Return whether a parameter or buffer of the block is a PyTorch quantized tensor.
+def block_holds_tensors_unmovable_to_meta(block: nn.Module) -> bool:
+    """Return whether a parameter or buffer of the block cannot be moved to the meta device.
 
-    Such tensors cannot be moved to the meta device: PyTorch 2.11 has no QuantizedMeta
-    kernel for ``aten::empty_quantized``.
+    PyTorch 2.11 cannot move PyTorch quantized, named or MKLDNN tensors or nested tensors
+    with the strided layout to the meta device: it has no QuantizedMeta kernel for
+    ``aten::empty_quantized``, supports named tensors only on real devices, does not
+    support the MKLDNN layout on the meta device, and has no NestedTensorMeta kernel for
+    ``aten::_to_copy``. Nested tensors with the jagged layout can be moved.
 
     Args:
         block (nn.Module): Transformer block.
 
     Returns:
-        bool: True if a parameter or buffer has ``is_quantized`` set, for example one made
-        with ``torch.quantize_per_tensor``.
+        bool: True if a parameter or buffer is quantized (``is_quantized``, for example one
+        made with ``torch.quantize_per_tensor``), has dimension names (``has_names()``), is
+        an MKLDNN tensor (``is_mkldnn``) or is a nested tensor with the strided layout.
     """
-    return any(tensor.is_quantized for tensor in (*block.parameters(), *block.buffers()))
+    return any(
+        tensor.is_quantized
+        or tensor.has_names()
+        or tensor.is_mkldnn
+        or (tensor.is_nested and tensor.layout == torch.strided)
+        for tensor in (*block.parameters(), *block.buffers())
+    )
 
 
 def _create_linear_attention_mask(

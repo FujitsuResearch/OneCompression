@@ -23,7 +23,7 @@ from onecomp.utils.blockwise import (
     _compute_per_type_attention_masks,
     _create_linear_attention_mask,
     _get_block_layer_type,
-    block_holds_quantized_tensors,
+    block_holds_tensors_unmovable_to_meta,
     blocks_share_submodules_or_tensors,
     expand_kwargs_batch,
     forward_input,
@@ -825,23 +825,55 @@ def test_blocks_share_submodules_or_tensors_is_false_for_blocks_with_their_own()
     assert not blocks_share_submodules_or_tensors(_make_two_blocks_sharing(None))
 
 
-@pytest.mark.parametrize("registered_as", ["buffer", "parameter"])
-def test_block_holds_quantized_tensors_is_true_for_a_quantized_tensor(registered_as: str) -> None:
+_UNMOVABLE_TO_META_TENSOR_FACTORIES = {
+    "quantized": lambda: torch.quantize_per_tensor(torch.ones(2), 0.1, 0, torch.qint8),
+    "named": lambda: torch.ones(2, names=("channel",)),
+    "strided_nested": lambda: torch.nested.nested_tensor([torch.ones(1), torch.ones(2)]),
+    "mkldnn": lambda: torch.ones(2).to_mkldnn(),
+}
+
+
+@pytest.mark.parametrize(
+    "kind, registered_as",
+    [
+        ("quantized", "buffer"),
+        ("quantized", "parameter"),
+        ("named", "parameter"),
+        ("strided_nested", "parameter"),
+        pytest.param(
+            "mkldnn",
+            "buffer",
+            marks=pytest.mark.skipif(
+                not torch.backends.mkldnn.is_available(), reason="PyTorch built without MKLDNN"
+            ),
+        ),
+    ],
+)
+def test_block_holds_tensors_unmovable_to_meta_is_true_for_quantized_named_nested_and_mkldnn(
+    kind: str, registered_as: str
+) -> None:
     """A qint8 tensor from ``torch.quantize_per_tensor``, registered as a buffer or as a
-    parameter beside float tensors, makes the block hold quantized tensors."""
+    parameter, a parameter with dimension names or a nested one with the strided layout, or
+    an MKLDNN buffer, beside float tensors, makes the block hold tensors that cannot be moved
+    to meta."""
     block = _BlockWithBuffer()
-    quantized = torch.quantize_per_tensor(torch.ones(2), 0.1, 0, torch.qint8)
+    tensor = _UNMOVABLE_TO_META_TENSOR_FACTORIES[kind]()
     if registered_as == "buffer":
-        block.register_buffer("qscale", quantized)
+        block.register_buffer("extra", tensor)
     else:
-        block.qweight = nn.Parameter(quantized, requires_grad=False)
+        block.extra = nn.Parameter(tensor, requires_grad=False)
 
-    assert block_holds_quantized_tensors(block)
+    assert block_holds_tensors_unmovable_to_meta(block)
 
 
-def test_block_holds_quantized_tensors_is_false_for_integer_and_float_tensors() -> None:
-    """A ``torch.int8`` buffer beside float tensors is not a quantized tensor."""
+def test_block_holds_tensors_unmovable_to_meta_is_false_for_int8_and_jagged_tensors() -> None:
+    """A ``torch.int8`` buffer and a nested parameter with the jagged layout, beside float
+    tensors, can be moved to meta."""
     block = _BlockWithBuffer()
     block.register_buffer("int8_scale", torch.ones(2, dtype=torch.int8))
+    block.jagged_scale = nn.Parameter(
+        torch.nested.nested_tensor([torch.ones(1), torch.ones(2)], layout=torch.jagged),
+        requires_grad=False,
+    )
 
-    assert not block_holds_quantized_tensors(block)
+    assert not block_holds_tensors_unmovable_to_meta(block)

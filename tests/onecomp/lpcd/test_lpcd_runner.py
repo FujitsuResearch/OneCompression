@@ -341,3 +341,31 @@ def test_only_the_block_with_a_quantized_buffer_is_copied_back(
     assert all(t.device.type == "cpu" for t in [*layers[0].parameters(), *layers[0].buffers()])
     assert layers[0].qscale.is_quantized
     assert all(t.is_meta for t in [*layers[1].parameters(), *layers[1].buffers()])
+
+
+def test_only_the_block_with_a_named_parameter_is_copied_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On CUDA, LPCD copies the first block, which holds a parameter with dimension names,
+    back to the CPU and still releases the second block."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    layers[0].named_scale = torch.nn.Parameter(
+        torch.ones(2, names=("channel",)), requires_grad=False
+    )
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    assert all(t.device.type == "cpu" for t in [*layers[0].parameters(), *layers[0].buffers()])
+    assert layers[0].named_scale.names == ("channel",)
+    assert all(t.is_meta for t in [*layers[1].parameters(), *layers[1].buffers()])

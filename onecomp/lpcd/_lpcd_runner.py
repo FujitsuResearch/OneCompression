@@ -24,7 +24,7 @@ from onecomp.quantizer._quantizer import Quantizer
 
 from ..qep._quantize_with_qep_arch import compute_hessian_and_crossterm, make_grouped_module
 from ..utils.blockwise import (
-    block_holds_quantized_tensors,
+    block_holds_tensors_unmovable_to_meta,
     blocks_share_submodules_or_tensors,
     forward_input,
     get_blocks_and_inputs,
@@ -49,8 +49,9 @@ def run_quantize_with_lpcd(
     Processed transformer blocks of the loaded model are released to the meta
     device, except that every processed block is copied back to the CPU if blocks
     share submodules, parameters or buffers, and so is each block that holds PyTorch
-    quantized tensors. A caller that holds the model finds the released blocks on
-    the meta device after this call.
+    quantized, named or MKLDNN tensors or nested tensors with the strided layout, which
+    cannot be moved to the meta device. A caller that holds the model finds the released
+    blocks on the meta device after this call.
 
     Args:
         model_config (ModelConfig): Model configuration
@@ -238,9 +239,9 @@ def run_quantize_with_lpcd(
         mse = compute_mse(block_q, block_f, inps_q, inps_f, batch_size, device, kwargs)
         logger.info(f"[INFO] Layer {block_idx + 1} MSE: {mse:.6e}")
 
-        # Look for quantized tensors before moving to meta instead of catching the error: when
+        # Check the tensors before moving to meta instead of catching the error: when
         # .to("meta") fails on one, part of the block may already be on meta.
-        if should_release_processed_blocks and not block_holds_quantized_tensors(block_q):
+        if should_release_processed_blocks and not block_holds_tensors_unmovable_to_meta(block_q):
             # Release rather than block_q.cpu(): host copies of the processed blocks would
             # pile up in host memory until the end of the run.
             block_q.to("meta")
