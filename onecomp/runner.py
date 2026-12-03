@@ -249,8 +249,13 @@ class Runner:
         3. Type check for ``quantizer`` / ``quantizers`` (must be ``Quantizer`` instances)
         4. At least one of them must be specified
         5. Parameter combination consistency check (see table below)
+        6. QEP support for the selected quantizer
+        7. Calibration dataset consistency when AutoBitQuantizer is used
+        8. MPS device restrictions on quantizers and chunked calibration
+        9. Diffusion model restrictions: all selected quantizers must be GPTQ
+           with at least 3 bits; QEP and LPCD are not supported
 
-        Valid parameter combinations:
+        Valid parameter combinations (subject to the additional restrictions above):
 
         ===========  ====  ================================
         quantizers   qep   calibration_config.batch_size
@@ -361,7 +366,7 @@ class Runner:
                         "Only GPTQ quantization supports MPS."
                     )
 
-        #
+        # Diffusion validation: GPTQ with at least 3 bits; QEP and LPCD are unsupported.
         if self.model_config.diffusion:
             if self.quantizers is not None:
                 for i, q in enumerate(self.quantizers):
@@ -372,7 +377,7 @@ class Runner:
                         )
                     elif q.wbits < 3:
                         raise ValueError(
-                            "Diffusion models require 3-bit quantization."
+                            "Diffusion models require at least 3-bit quantization."
                         )
             elif not isinstance(self.quantizer, GPTQ):
                 raise ValueError(
@@ -381,7 +386,7 @@ class Runner:
             else:
                 if self.quantizer.wbits < 3:
                     raise ValueError(
-                        "Diffusion models require 3-bit quantization."
+                        "Diffusion models require at least 3-bit quantization."
                     )
 
             if self.qep:
