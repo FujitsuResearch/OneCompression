@@ -245,7 +245,7 @@ class TestLPCDBehavior:
 
 def test_processed_blocks_are_released_to_meta(monkeypatch: pytest.MonkeyPatch) -> None:
     """On CUDA, LPCD moves the first block to meta before the second block first runs, and
-    leaves every transformer block, but not the embeddings, on meta."""
+    leaves every transformer block on meta, and keeps the embeddings on the CPU."""
     torch.manual_seed(0)
     model = make_tiny_llama()
     layers = model.model.layers
@@ -264,7 +264,7 @@ def test_processed_blocks_are_released_to_meta(monkeypatch: pytest.MonkeyPatch) 
 
     assert first_block_on_meta == [True]
     assert all(t.is_meta for t in [*layers.parameters(), *layers.buffers()])
-    assert not model.model.embed_tokens.weight.is_meta
+    assert model.model.embed_tokens.weight.device.type == "cpu"
 
 
 def test_processed_blocks_are_copied_back_when_blocks_share_a_submodule(
