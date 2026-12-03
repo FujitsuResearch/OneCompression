@@ -13,9 +13,10 @@
   stored in the checkpoint), or anonymous memory, as for converted weights and weights
   rebuilt on or after loading, such as fused, dequantized or split MoE experts. Each
   released block drops the storage of its weights and buffers without copying it back to
-  the CPU. Models whose transformer blocks share parameters or buffers still copy
-  processed blocks back to the CPU, and so does each block that holds PyTorch quantized
-  tensors, which cannot be moved to the meta device. Quantization results are unchanged.
+  the CPU. Models whose transformer blocks share submodules, parameters or buffers still
+  copy processed blocks back to the CPU, and so does each block that holds PyTorch
+  quantized, named or MKLDNN tensors or nested tensors with the strided layout, which
+  cannot be moved to the meta device. Quantization results are unchanged.
 - With architecture-aware QEP and LPCD, processed transformer blocks may be on the meta
   device when `Quantizer.execute_post_processing()` is called, so post-processing in a
   custom quantizer cannot rely on reading their weights. The built-in quantizers do not
@@ -25,7 +26,8 @@
 
 - Added tests that check architecture-aware QEP and LPCD release each processed block
   before the next block runs, copy processed blocks back when blocks share a submodule,
-  and copy back only the block that holds a quantized buffer. The MoE RTN-fallback test
+  also one that registers its buffer only in its first forward pass, and copy back only
+  the block that holds a quantized buffer or a named parameter. The MoE RTN-fallback test
   now checks the applied weight in the block's last forward pass before the block is
   released.
 
