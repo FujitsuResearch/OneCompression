@@ -152,3 +152,122 @@ class TestRunnerCheckMPS:
             ValueError, match=r"MPS quantization does not support calibration_config\.batch_size"
         ):
             runner.check()
+
+
+class TestRunnerCheckDiffusion:
+    """Diffusion requires GPTQ with at least 3 bits and disallows QEP and LPCD."""
+
+    @pytest.fixture
+    def model_config(self):
+        return ModelConfig(
+            model_id="TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T",
+            device="cpu",
+            diffusion=True,
+        )
+
+    @pytest.mark.parametrize("wbits", [3, 4, 8])
+    def test_single_gptq_with_at_least_three_bits_passes(self, model_config, wbits):
+        runner = Runner(model_config=model_config, quantizer=GPTQ(wbits=wbits))
+
+        runner.check()
+
+    def test_multiple_gptq_with_at_least_three_bits_passes(self, model_config):
+        runner = Runner(
+            model_config=model_config,
+            quantizers=[GPTQ(wbits=3), GPTQ(wbits=4), GPTQ(wbits=8)],
+            calibration_config=CalibrationConfig(batch_size=2),
+        )
+
+        runner.check()
+
+    def test_single_two_bit_gptq_raises_clear_error(self, model_config):
+        runner = Runner(model_config=model_config, quantizer=GPTQ(wbits=2))
+
+        with pytest.raises(
+            ValueError, match=r"^Diffusion models require at least 3-bit quantization\.$"
+        ):
+            runner.check()
+
+    @pytest.mark.parametrize("invalid_index", [0, 1, 2])
+    def test_multiple_gptq_rejects_any_two_bit_quantizer(self, model_config, invalid_index):
+        quantizers = [GPTQ(wbits=3), GPTQ(wbits=4), GPTQ(wbits=8)]
+        quantizers[invalid_index] = GPTQ(wbits=2)
+        runner = Runner(
+            model_config=model_config,
+            quantizers=quantizers,
+            calibration_config=CalibrationConfig(batch_size=2),
+        )
+
+        with pytest.raises(
+            ValueError, match=r"^Diffusion models require at least 3-bit quantization\.$"
+        ):
+            runner.check()
+
+    def test_single_non_gptq_quantizer_raises(self, model_config):
+        runner = Runner(model_config=model_config, quantizer=JointQ(bits=4))
+
+        with pytest.raises(ValueError, match=r"^Diffusion models require GPTQ quantization\.$"):
+            runner.check()
+
+    @pytest.mark.parametrize("invalid_index", [0, 1, 2])
+    def test_multiple_quantizers_rejects_any_non_gptq(self, model_config, invalid_index):
+        quantizers = [GPTQ(wbits=3), GPTQ(wbits=4), GPTQ(wbits=8)]
+        quantizers[invalid_index] = JointQ(bits=4)
+        runner = Runner(
+            model_config=model_config,
+            quantizers=quantizers,
+            calibration_config=CalibrationConfig(batch_size=2),
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=rf"^quantizers\[{invalid_index}\] \(JointQ\) is not supported for diffusion "
+            r"models\. Only GPTQ quantization is supported\.$",
+        ):
+            runner.check()
+
+    def test_autobit_with_only_gptq_candidates_is_not_supported(self, model_config):
+        quantizer = AutoBitQuantizer(
+            quantizers=[GPTQ(wbits=3), GPTQ(wbits=4)],
+            target_bit=3.5,
+        )
+        runner = Runner(model_config=model_config, quantizer=quantizer)
+
+        with pytest.raises(ValueError, match=r"^Diffusion models require GPTQ quantization\.$"):
+            runner.check()
+
+    def test_qep_is_not_supported(self, model_config):
+        runner = Runner(model_config=model_config, quantizer=GPTQ(wbits=4), qep=True)
+
+        with pytest.raises(ValueError, match=r"^QEP is not supported for diffusion models\.$"):
+            runner.check()
+
+    @pytest.mark.parametrize("multiple_quantizers", [False, True], ids=["single", "multiple"])
+    def test_lpcd_is_not_supported(self, model_config, multiple_quantizers):
+        quantizer_kwargs = (
+            {
+                "quantizers": [GPTQ(wbits=3), GPTQ(wbits=4)],
+                "calibration_config": CalibrationConfig(batch_size=2),
+            }
+            if multiple_quantizers
+            else {"quantizer": GPTQ(wbits=4)}
+        )
+        runner = Runner(model_config=model_config, lpcd=True, **quantizer_kwargs)
+
+        with pytest.raises(ValueError, match=r"^LPCD is not supported for diffusion models\.$"):
+            runner.check()
+
+    @pytest.mark.parametrize("multiple_quantizers", [False, True], ids=["single", "multiple"])
+    def test_two_bit_gptq_without_diffusion_still_passes(self, model_config, multiple_quantizers):
+        model_config.diffusion = False
+        quantizer_kwargs = (
+            {
+                "quantizers": [GPTQ(wbits=4), GPTQ(wbits=2)],
+                "calibration_config": CalibrationConfig(batch_size=2),
+            }
+            if multiple_quantizers
+            else {"quantizer": GPTQ(wbits=2)}
+        )
+        runner = Runner(model_config=model_config, **quantizer_kwargs)
+
+        runner.check()
