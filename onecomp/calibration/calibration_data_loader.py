@@ -146,6 +146,40 @@ def prepare_calibration_dataset(
     return add_model_specific_inputs(result, model)
 
 
+def prepare_diffusion_calibration_dataset(
+    tokenizer,
+    device,
+    calibration_config: CalibrationConfig,
+    model,
+    logger=None,
+    *,
+    mask_token_id=None,
+):
+    """Prepare noisy inputs for masked discrete diffusion with a linear mask schedule.
+
+    Each clean chunk represents one noise level t sampled uniformly in [0, 1).
+    Independently replace each attended, non-special token with probability t.
+    No timestep field is added: this targets models that infer noise from the masks.
+    Set mask_token_id explicitly if the tokenizer does not declare a mask token.
+    """
+    if mask_token_id is None:
+        mask_token_id = getattr(tokenizer, "mask_token_id", None)
+    if not isinstance(mask_token_id, int) or mask_token_id < 0:
+        raise ValueError("A non-negative mask_token_id is required for masked diffusion")
+
+    inputs = prepare_calibration_dataset(tokenizer, device, calibration_config, model, logger)
+    ids = inputs["input_ids"]
+    eligible = inputs["attention_mask"].bool()
+    special_ids = getattr(tokenizer, "all_special_ids", [])
+    if special_ids:
+        eligible = eligible & ~torch.isin(ids, ids.new_tensor(special_ids))
+
+    rng = torch.Generator(device="cpu").manual_seed(calibration_config.seed)
+    rates = torch.rand((ids.size(0), 1), generator=rng, device="cpu")
+    masked = (torch.rand(ids.shape, generator=rng, device="cpu") < rates).to(ids.device)
+    return {**inputs, "input_ids": ids.masked_fill(eligible & masked, mask_token_id)}
+
+
 _TEXT_COLUMN_CANDIDATES = ("text", "content", "sentence", "document", "body", "input")
 
 
