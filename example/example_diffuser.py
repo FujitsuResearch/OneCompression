@@ -1,5 +1,5 @@
 import torch
-from onecomp import GPTQ, CalibrationConfig, ModelConfig, Runner, setup_logger, prepare_diffusion_calibration_dataset
+from onecomp import GPTQ, CalibrationConfig, ModelConfig, Runner, setup_logger
 
 # Set up logger (output logs to stdout)
 setup_logger()
@@ -12,6 +12,7 @@ model_config = ModelConfig(
     model_id="inclusionAI/LLaDA2.1-mini",
     device=DEVICE,
     dtype="bfloat16",
+    diffusion=True,
 )
 
 # Configure the quantization method
@@ -22,7 +23,7 @@ gptq = GPTQ(wbits=4)
 runner = Runner(
     model_config=model_config,
     quantizer=gptq,
-    calibration_config=CalibrationConfig(max_length=512, num_calibration_samples=128),
+    calibration_config=CalibrationConfig(max_length=512, num_calibration_samples=64),
     qep=False,
 )
 
@@ -45,10 +46,10 @@ runner = Runner(
 runner.run()
 
 quantized_model, tokenizer = runner.create_quantized_model()
-quantized_model = quantized_model.to(DEVICE)
+quantized_model = quantized_model.to(DEVICE).eval()
 
 input = tokenizer(PROMPT, return_tensors="pt").to(DEVICE)["input_ids"]
 
 with torch.no_grad():
-    quantized_output_ids = quantized_model.generate(input, gen_length=32)
-    print(tokenizer.decode(quantized_output_ids, skip_special_tokens=True))
+    output = quantized_model.generate(input, gen_length=32)
+    print(tokenizer.decode(output[0], skip_special_tokens=True))
