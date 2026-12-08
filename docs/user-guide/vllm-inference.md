@@ -214,7 +214,8 @@ Complete working examples (quantization + vLLM inference) are available:
 
 `JointQ` and `RTN` follow exactly the same flow as the GPTQ example above —
 substitute `JointQ(bits=4, group_size=128)` or `RTN(wbits=4, groupsize=128)` for the
-quantizer (JointQ additionally requires `qep=False`).
+quantizer. For JointQ quantization with `qep=True`, see the
+[recommended QEP settings](../algorithms/qep.md#jointq).
 
 ### 3. Chat with Open WebUI (optional)
 

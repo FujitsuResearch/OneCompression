@@ -79,6 +79,15 @@ quantized weight appears unstable. The retry is triggered when
 `regularization_retry_threshold`. Set `regularization_retry_lambda=None` to
 disable this fallback.
 
+!!! warning "Regularization with QEP is under research"
+  JointQ supports `qep=True`, but combining QEP with JointQ regularization is
+  under research. With QEP, the regularization target is the corrected weight
+  matrix rather than the original model weights. We recommend setting
+  `regularization_lambda=None` and `regularization_retry_lambda=None`, with
+  no per-layer regularization overrides, for QEP runs. See
+  [QEP with JointQ](qep.md#jointq) for the recommended configuration and the
+  distinction between JointQ regularization and QEP damping.
+
 ## Parameters
 
 | Parameter               | Type           | Description                                                | Default  |
@@ -223,4 +232,5 @@ script for an end-to-end quantize → save → serve example.
 - JointQ requires GPU for computation (CUDA-based local search).
 - Group-wise quantization (`group_size > 0`) is recommended for accuracy.
   Set `group_size=None` for per-channel quantization.
-- JointQ does not support QEP; create the `Runner` with `qep=False`.
+- JointQ supports both QEP implementations with `qep=True`; see
+  [QEP with JointQ](qep.md#jointq) for the recommended unregularized configuration.

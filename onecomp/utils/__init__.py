@@ -30,6 +30,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "effective_bits_per_param": (".vram_estimator", "effective_bits_per_param"),
     "estimate_target_bitwidth": (".vram_estimator", "estimate_target_bitwidth"),
     "estimate_wbits_from_vram": (".vram_estimator", "estimate_wbits_from_vram"),
+    "group_size_for_quantizer": (".vram_estimator", "group_size_for_quantizer"),
     "raw_bits_for_quantizer": (".vram_estimator", "raw_bits_for_quantizer"),
     "weight_memory_gb": (".vram_estimator", "weight_memory_gb"),
 }

@@ -62,6 +62,14 @@ def raw_bits_for_quantizer(q):
     return None
 
 
+def group_size_for_quantizer(quantizer):
+    """Resolve GPTQ's groupsize or JointQ's group_size; -1 denotes per-channel."""
+    group_size = getattr(quantizer, "groupsize", None)
+    if group_size is None:
+        group_size = getattr(quantizer, "group_size", None)
+    return group_size if group_size is not None else -1
+
+
 def effective_bits_for_quantizer(q, in_features=None):
     """Effective bits per param for one quantizer, including scale/zero metadata.
 
@@ -73,13 +81,9 @@ def effective_bits_for_quantizer(q, in_features=None):
     if raw is None:
         return 16.0
 
-    gs = getattr(q, "groupsize", None)
-    if gs is None:
-        gs = getattr(q, "group_size", -1)
-
     return effective_bits_per_param(
         wbits=raw,
-        group_size=gs if gs is not None else -1,
+        group_size=group_size_for_quantizer(q),
         in_features=in_features,
     )
 
