@@ -1,5 +1,25 @@
 # Change log
 
+## [v1.5.0(WIP)+feature/jointq-qep] 2026-11-16
+
+### Features
+
+- Added QEP support for JointQ in both generic and architecture-aware
+  runners, including AutoBit with JointQ candidates when fused-layer constraints
+  are disabled. JointQ optimizes QEP-corrected weights using undamped input
+  statistics; its existing regularization and retry behavior are preserved.
+- Architecture-aware QEP now accumulates statistics in the quantizer's configured
+  precision and forwards token counts to JointQ, including observed MoE experts.
+  AutoBit promotes statistics precision across its candidates. GPTQ-only defaults
+  and the existing MoE no-correction and unobserved-expert policies are unchanged.
+
+### Tests
+
+- Added CPU tests for QEP statistics, corrected-weight targets, regularization,
+  activation ordering, both Runner paths, mixed AutoBit, and MoE expert recovery.
+- Updated Runner configuration checks to accept JointQ while retaining rejection
+  of quantizers and candidates without QEP support.
+
 ## [Unreleased]
 
 ### Breaking Changes

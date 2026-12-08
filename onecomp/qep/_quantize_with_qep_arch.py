@@ -126,6 +126,7 @@ def compute_hessian_and_crossterm(
     kwargs: dict[str, torch.Tensor],
     batch_size: int,
     device: torch.device,
+    dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """
 
@@ -139,6 +140,7 @@ def compute_hessian_and_crossterm(
         kwargs (dict[str, torch.Tensor]): The keyword arguments for the forward pass.
         batch_size (int): The batch size for computation.
         device (torch.device): The device to use for computation.
+        dtype (torch.dtype): Precision for activation products and accumulation.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor, int]: The Hessian matrix, the
@@ -161,8 +163,8 @@ def compute_hessian_and_crossterm(
 
     # Initialize Hessian and cross-term matrix
     hidden_dim = module_q.in_features
-    H = torch.zeros((hidden_dim, hidden_dim), device=device)
-    C = torch.zeros((hidden_dim, hidden_dim), device=device)
+    H = torch.zeros((hidden_dim, hidden_dim), device=device, dtype=dtype)
+    C = torch.zeros((hidden_dim, hidden_dim), device=device, dtype=dtype)
 
     # compute Hessian and crossterm
     N = inps_q.size(0)
@@ -179,8 +181,8 @@ def compute_hessian_and_crossterm(
         _ = block_q(inps_q[first:last].to(device), **batch_kwargs)
         _ = block_f(inps_f[first:last].to(device), **batch_kwargs)
 
-        x_q = dest["q"].view(-1, hidden_dim).float()
-        x_f = dest["f"].view(-1, hidden_dim).float()
+        x_q = dest["q"].view(-1, hidden_dim).to(dtype=dtype)
+        x_f = dest["f"].view(-1, hidden_dim).to(dtype=dtype)
 
         tmp = x_q.size(0)
 
@@ -209,13 +211,15 @@ def _compute_per_module_hessians(
     kwargs: dict[str, torch.Tensor],
     batch_size: int,
     device: torch.device,
+    dtype: torch.dtype = torch.float32,
 ) -> dict[nn.Module, tuple[torch.Tensor, int] | None]:
     """Compute independent Hessians for each module via shared forward passes.
 
     Used for MoE expert layers where the standard cross-term computation
     is invalid (the router in quantized vs full-precision blocks may route
     different tokens to the same expert).  Each module gets its own Hessian
-    built solely from the quantized block's activations.
+    built solely from the quantized block's activations, with products and
+    accumulation performed in ``dtype``.
 
     Returns:
         Mapping from module to ``(hessian, nsamples)`` where ``nsamples`` is
@@ -236,7 +240,7 @@ def _compute_per_module_hessians(
     nsamples: dict[int, int] = {}
     for i, m in enumerate(modules):
         dim = m.in_features
-        hessians[i] = torch.zeros((dim, dim), device=device)
+        hessians[i] = torch.zeros((dim, dim), device=device, dtype=dtype)
         nsamples[i] = 0
 
     N = inps.size(0)
@@ -252,7 +256,7 @@ def _compute_per_module_hessians(
         for i, m in enumerate(modules):
             if i not in dest:
                 continue
-            x = dest[i].view(-1, m.in_features).float()
+            x = dest[i].view(-1, m.in_features).to(dtype=dtype)
             tmp = x.size(0)
             if tmp == 0:
                 continue
@@ -491,6 +495,7 @@ def run_quantize_with_qep_arch(
                 kwargs,
                 batch_size,
                 device,
+                dtype=quantizer.hessian_dtype,
             )
 
             # 3-2, For each module in the group, perform weight correction and quantization
@@ -526,7 +531,9 @@ def run_quantize_with_qep_arch(
                     perccorr=qep_config.perccorr,
                     hessian=H.clone(),
                     delta_hatX=layer_delta,
-                    nsamples=nsamples_arch if quantizer.flag_nsamples else None,
+                    nsamples=(
+                        nsamples_arch if quantizer.flag_nsamples or quantizer.flag_xtx else None
+                    ),
                 )
 
                 # Update the weights of the target layer
@@ -559,6 +566,7 @@ def run_quantize_with_qep_arch(
                 kwargs,
                 batch_size,
                 device,
+                dtype=quantizer.hessian_dtype,
             )
             for module_q in expert_modules_q:
                 name = quantizer.module_to_name[module_q]
@@ -600,7 +608,11 @@ def run_quantize_with_qep_arch(
                         perccorr=qep_config.perccorr,
                         hessian=H,
                         delta_hatX=None,
-                        nsamples=nsamples_expert if quantizer.flag_nsamples else None,
+                        nsamples=(
+                            nsamples_expert
+                            if quantizer.flag_nsamples or quantizer.flag_xtx
+                            else None
+                        ),
                     )
                     del H, entry
                 try:

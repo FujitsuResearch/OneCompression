@@ -313,6 +313,7 @@ See [`notebook/README.md`](./notebook/README.md) for local setup, or the
 | | [example_qep_gptq.py](./example/example_qep_gptq.py) | GPTQ + QEP (error propagation) |
 | | [example_lpcd_gptq.py](./example/example_lpcd_gptq.py) | GPTQ + QEP + LPCD quantization |
 | | [example_jointq.py](./example/example_jointq.py) | JointQ quantization |
+| | [example_qep_jointq.py](./example/example_qep_jointq.py) | JointQ + QEP (error propagation) |
 | | [example_mdbf.py](./example/example_mdbf.py) | MDBF quantization |
 | | [example_autobit.py](./example/example_autobit.py) | AutoBit mixed-precision quantization |
 | | [example_auto_run.py](./example/example_auto_run.py) | AutoBit with automatic VRAM estimation |

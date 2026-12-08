@@ -361,6 +361,47 @@ class Runner:
                         "Only GPTQ quantization supports MPS."
                     )
 
+        if self.lpcd_config is not None or self.qep:
+            for configured in self.quantizers or (self.quantizer,):
+                self._check_jointq_compatibility(configured)
+
+    def _check_jointq_compatibility(self, quantizer):
+        """Reject LPCD for JointQ and warn about regularization in the QEP path."""
+        from .quantizer.jointq import JointQ
+
+        candidates = (
+            quantizer.quantizers if isinstance(quantizer, AutoBitQuantizer) else (quantizer,)
+        )
+        for candidate in candidates:
+            if not isinstance(candidate, JointQ):
+                continue
+            if self.lpcd_config is not None:
+                raise ValueError(
+                    "JointQ does not support LPCD, including as an AutoBit candidate. "
+                    "Set lpcd=False to use JointQ, or use a compatible quantizer such as GPTQ."
+                )
+
+            lambdas = [candidate.regularization_lambda]
+            if isinstance(candidate.regularization_lambda_by_layer, dict):
+                lambdas.extend(candidate.regularization_lambda_by_layer.values())
+            regularization_enabled = any(
+                isinstance(value, (int, float)) and value > 0 for value in lambdas
+            )
+            retry_enabled = (
+                candidate.regularization_retry_lambda is not None
+                and candidate.regularization_retry_threshold is not None
+            )
+            if regularization_enabled or retry_enabled:
+                self.logger.warning(
+                    "QEP with JointQ regularization (including automatic retries) is not "
+                    "recommended: for layers corrected by QEP, regularization penalizes "
+                    "deviations from QEP-corrected weights rather than original weights. "
+                    "Set regularization_lambda=None, "
+                    "regularization_retry_lambda=None, and leave regularization_lambda_by_layer "
+                    "unset for JointQ."
+                )
+                break
+
     def _exclude_moe_router_if_needed(self):
         """Exclude MoE router and shared-expert-gate layers from quantization.
 
