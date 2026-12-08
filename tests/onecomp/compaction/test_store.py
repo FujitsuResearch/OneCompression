@@ -7,6 +7,7 @@ import pytest
 
 from onecomp.compaction import store as store_module
 from onecomp.compaction.store import ObsStore
+from tests.onecomp.fixtures.file_modes import requires_posix_modes
 
 
 def test_put_is_idempotent_and_ids_are_stable():
@@ -91,6 +92,7 @@ def test_wal_roundtrip(tmp_path):
     assert restored.get(rec2.obs_id).full_content == "hello world"
 
 
+@requires_posix_modes
 def test_wal_is_owner_only(tmp_path):
     wal = tmp_path / "private.wal"
     with ObsStore(wal_path=wal) as store:

@@ -5,8 +5,42 @@ Copyright 2025-2026 Fujitsu Ltd.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Tuple
+
+#: Largest integer an archive column, sequence or offset can hold (SQLite INTEGER).
+MAX_ARCHIVE_INTEGER = (1 << 63) - 1
+
+#: Longest command signature an archive row stores. Longer commands are kept
+#: by :func:`bounded_command` as a prefix plus the digest of the whole text.
+MAX_COMMAND_CHARS = 16_384
+
+#: Longest ``source_key``, the host's identifier of the call or event that
+#: produced an occurrence.
+MAX_SOURCE_KEY_CHARS = 1_024
+
+#: One model-facing recall page. ``_recall_chunk`` indices count pages of this
+#: size, so a running session keeps the value it started with.
+DEFAULT_MAX_RECALL_UNITS = 4096
+
+
+def bounded_command(value: str) -> str:
+    """Return ``value`` if it fits a command signature, else a digest-tagged prefix.
+
+    Two long commands that share a prefix keep distinct signatures, because
+    the suffix names the SHA-256 of the complete command.
+    """
+    if not isinstance(value, str):
+        raise ValueError("command must be a string")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("command must contain valid Unicode") from exc
+    if len(value) <= MAX_COMMAND_CHARS:
+        return value
+    suffix = f"… [sha256={hashlib.sha256(encoded).hexdigest()}]"
+    return value[: MAX_COMMAND_CHARS - len(suffix)] + suffix
 
 
 class _FrozenDict(dict):
@@ -108,6 +142,51 @@ class TextChunk:
 
 
 @dataclass(frozen=True)
+class LineMatch:
+    """One ``\\n``-delimited line of an observation that contains a literal.
+
+    ``line_number`` is 1-based. ``char_start``/``char_end`` address the line
+    without its terminator, so an exact range recall returns ``text``.
+    """
+
+    line_number: int
+    char_start: int
+    char_end: int
+    text: str
+    #: ``False`` for a line included only as context around a match.
+    is_match: bool = True
+
+
+@dataclass(frozen=True)
+class RecallPage:
+    """One exact, bounded slice of an observation and where the next starts.
+
+    ``text`` is ``full_content[char_start:char_end]``. A page that ends on a
+    line boundary continues at ``next_line``; one that had to cut a line
+    longer than the page continues at character ``next_char``. Both are
+    ``None`` when the requested part was returned completely.
+    """
+
+    obs_id: str
+    text: str
+    char_start: int
+    char_end: int
+    first_line: int
+    last_line: int
+    total_chars: int
+    total_lines: int
+    next_line: Optional[int] = None
+    next_char: Optional[int] = None
+    #: End of the requested part, for a continuation of the same request.
+    requested_last_line: int = 0
+    requested_char_end: int = 0
+
+    @property
+    def complete(self) -> bool:
+        return self.next_line is None and self.next_char is None
+
+
+@dataclass(frozen=True)
 class TokenIdChunk:
     """Exact, adjacent slice of an encoded token sequence."""
 
@@ -183,7 +262,11 @@ class InvocationAudit:
 
 @dataclass(frozen=True)
 class MigrationReport:
-    """Deterministic result of importing one experimental JSONL WAL."""
+    """Deterministic result of importing one experimental JSONL WAL.
+
+    ``loaded`` rows are in the archive after the import; ``already_present``
+    of them were there before it, from an earlier run of the same import.
+    """
 
     source: str
     destination: str
@@ -191,6 +274,7 @@ class MigrationReport:
     skipped: int
     aliases_registered: int
     errors: Tuple[str, ...] = ()
+    already_present: int = 0
 
 
 @dataclass(frozen=True)

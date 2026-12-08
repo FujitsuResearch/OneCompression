@@ -70,11 +70,12 @@ Other Hugging Face-compatible models may work but are currently untested.
 
 `onecomp.compaction` provides a production `formal-v1` profile: every tool
 occurrence commits transactionally to a private SQLite archive, receives a
-fixed-width ID, and can be recovered exactly through bounded full, chunk, or
-range recall. `CompactionRunner` works standalone; authenticated MCP sessions,
-provider-boundary guards, an OpenHands condenser, Claude Code output replacement,
-a generated OpenCode plugin, and a Codex-safe standalone command boundary
-integrate it with agent hosts. Single-run reports and dashboards never include
+fixed-width ID, and can be recovered exactly: search every line, read a line
+range, or use bounded full, chunk, or range recall. `CompactionRunner` works
+standalone; `onecomp-arc install` sets up Claude Code and Codex in one command,
+and authenticated MCP sessions, provider-boundary guards, the Claude Agent SDK
+(`with_arc`), an OpenHands condenser with recall tools, and a generated OpenCode
+plugin integrate it with other agent hosts. Single-run reports and dashboards never include
 observation bodies. See the
 [compaction guide](docs/user-guide/arc-compaction.md) and
 [MCP guide](docs/user-guide/mcp-server.md).
@@ -343,6 +344,8 @@ See [`notebook/README.md`](./notebook/README.md) for local setup, or the
 | | [example_serve_cpu.py](./example/cpu_inference/example_serve_cpu.py) | Serve a GGUF model with llama.cpp on CPU |
 | MCP | [example_mcp_client.py](./example/example_mcp_client.py) | Minimal stdio JSON-RPC client for MCP tool calls |
 | Context Compaction | [example_arc_engine.py](./example/compaction/example_arc_engine.py) | Minimal LLM-free agent loop with exact observation recall |
+| | [example_claude_agent_sdk.py](./example/compaction/example_claude_agent_sdk.py) | Claude Agent SDK application whose long shell results are archived and searched (`with_arc`) |
+| | [example_openhands_condenser.py](./example/compaction/example_openhands_condenser.py) | OpenHands SDK agent with the ARC condenser and its recall tools |
 | Reasoning Compression | [example_reasoning_compression.py](./example/example_reasoning_compression.py) | Compare none / fixed / prompt_budget / ThinkBrake / DEER / stability reasoning policies with the Transformers reference backend (experimental) |
 | | [example_reasoning_vllm_inference.py](./example/vllm_inference/example_reasoning_vllm_inference.py) | Per-request reasoning compression policies in a vLLM batch (experimental) |
 

@@ -26,6 +26,10 @@ also safe in that minimal environment.
 
 The server reads requests from stdin and writes responses to stdout, one JSON message per line.
 It is normally launched automatically by the MCP client (Cursor, Claude Desktop, etc.).
+One connection answers its requests in order, so a long `quantize` or `evaluate` call
+delays the compaction calls behind it; give agents that compact their context their own
+`--compaction-only` server, whose calls take milliseconds. Sessions themselves are
+thread-safe for hosts that call the Python functions from several threads.
 
 ## Available tools
 
@@ -56,18 +60,21 @@ The server also exposes [`onecomp.compaction`](../algorithms/overview.md) — AR
 (Addressable Recall for Compaction) — as session-based tools, so MCP-capable agent
 platforms (e.g. OpenHands) can manage an agent's context window without importing
 OneComp. Each default server session is an authenticated `formal-v1`
-`CompactionRunner`, so one server process can safely serve many tenant-bound agents.
+`CompactionRunner`, so one server process can safely serve many agents. `tenant_id` is a
+tool argument, which the model may fill in: it keeps cooperating agents apart, and becomes a
+boundary when the operator pins it with `--tenant NAME` (or `ONECOMP_MCP_TENANT`), after
+which a call naming another tenant is refused.
 
 | Tool | Description |
 |------|-------------|
 | `compaction_start_session` | Create a session; returns `session_id` and a system-prompt snippet that teaches the LLM the `_recall` protocol. |
 | `compaction_close_session` | Close a session, flush its WAL, free its store. |
-| `compaction_begin_step` | Optional step boundary (one LLM response); resets the per-step recall budget. |
+| `compaction_begin_step` | Optional step boundary (one LLM response); resets the per-step recall budget, which formal sessions leave unbounded unless `recall_per_step` is set, because their recalls are tool calls the host's loop already bounds. |
 | `compaction_record_observation` | Store an executed action's output verbatim; returns the stable `obs_id`. Also marks a step boundary. |
 | `compaction_compact_messages` | Compact a message buffer: long observations tagged with `_obs_id` become bounded, recall-able citations. `max_chars > 0` shrinks until the buffer fits. |
-| `compaction_handle_action` | Intercept a raw LLM action; serves `_recall §<id>` / `_recall_meta §<id>` from the store, passes anything else through. |
-| `compaction_recall` | MCP-native recovery by `obs_id`: bounded `meta`, `full`, deterministic `chunk`, or exact character `range`. |
-| `compaction_list_observations` | Bounded, paginated handle/metadata index with optional command/path search; does not return stored bodies. |
+| `compaction_handle_action` | Intercept a raw LLM action; serves `_recall §<id>` and `_recall_meta §<id>` from the store, and in formal-v1 sessions also `_recall_chunk §<id> N`, `_recall_range §<id> START:END`, `_catalog [CURSOR [LIMIT]]` and `_catalog find TEXT`; passes anything else through. |
+| `compaction_recall` | MCP-native recovery by `obs_id`, as a citation shows it with or without its `§`: `search` (every line containing a text, with its number) and paged `lines` and character `range` reads that end with the call that continues them (formal-v1 sessions), bounded `meta`, `full`, or deterministic `chunk`. |
+| `compaction_list_observations` | Bounded, paginated handle/metadata index with optional command/path search (formal-v1 sessions also match handles and tags); does not return stored bodies. |
 | `compaction_verify_value` | Anti-confabulation guard: check that a value the agent wants to submit appeared verbatim in some observation. |
 | `compaction_session_stats` | Session telemetry: observations, compactions, recalls, evictions. |
 
@@ -80,10 +87,21 @@ requires the random session token returned by `compaction_start_session`;
 `--allow-unauthenticated-sessions` is an explicit compatibility escape hatch.
 For persistent formal sessions, set `max_archive_bytes` on
 `compaction_start_session` to an exact UTF-8 body quota. A value of `0` leaves
-storage quota policy to the deployment. One persistent archive can belong to
-only one live session in a server process. Close that session before resuming
-the archive. Its tenant identity is stored as a SHA-256 binding, not plaintext;
-a later session from another tenant is rejected even after process restart.
+storage quota policy to the deployment. `summary_max_chars` defaults to null: a
+formal summary is then at most one page, as in every other ARC host, and an
+experimental one keeps its engine's bound; `0` lifts the bound. The server's
+profile and token requirement are fixed when it starts, and a start that names
+either, or a setting only the other profile reads (`recall_budget_chars` and
+`recall_max_chars` are experimental-v1 settings, `max_recall_units` and
+`max_archive_bytes` formal-v1 ones), is refused as invalid params. One persistent archive can belong to
+only one live session in a server process. Sessions stay open until they are
+closed; set `ttl_seconds` on `compaction_start_session` to close an idle
+session automatically, even when no further request arrives, and start the server with `--max-sessions N` to cap
+open sessions (both default to 0, meaning unlimited); a start the cap refuses creates no
+archive. Close a session before
+resuming the archive. Its tenant identity is stored as a SHA-256 binding, not plaintext;
+a later session from another tenant is rejected even after process restart, which holds
+against a model that names a tenant itself only on a server started with `--tenant`.
 
 There are two integration levels. Any MCP host, including OpenHands, can discover
 and call the session, record, recall, verification, and telemetry tools directly.
@@ -113,20 +131,30 @@ bookkeeping cannot delete a message already owned by an external client.
 
 If a session enables `wal_path`, the formal profile treats it as a SQLite
 archive path. The path is restricted to
-`ONECOMP_MCP_WAL_ROOT` (the server's working directory by default). Prefer the
+`ONECOMP_MCP_WAL_ROOT` (by default the private per-user directory
+`~/.cache/onecomp/arc-mcp`, so archives never land among the files of the directory the
+server was started in, and a relative path names the same archive wherever it starts). Prefer the
 equivalent `--wal-root` option when launching the server; relative WAL paths are
 resolved beneath it. This prevents an
 LLM-controlled tool argument from appending to unrelated server files.
 Set `resume_wal=true` together with the same `wal_path` when starting a
-replacement session to restore the persisted observations. Experimental JSONL
+replacement session to restore the persisted observations. Resuming refuses a
+file that is not an ARC archive of the session's profile, and a start without
+`resume_wal` refuses an existing archive rather than writing into it. Experimental JSONL
 archives should be migrated with `onecomp-arc migrate`. Resume with the same
 `tenant_id` that first bound the formal archive.
+A summary returned by `compaction_compact_messages` is trusted again, when the
+client sends it back, only under the key that made it; by default the key lives
+and dies with the server process. Start the server with
+`--summary-key-path FILE` to keep it in a private file, created on first use,
+so that a session resumed by a later server process trusts its earlier
+summaries. Clients cannot choose the file.
 
 ## Native OpenHands condenser
 
 The optional adapter targets the current OpenHands SDK condenser API. It records
-forgotten `ObservationEvent` bodies, returns a native `Condensation`, and registers a
-recall tool backed by the same in-process engine:
+forgotten `ObservationEvent` bodies, returns a native `Condensation`, and provides
+recall tools backed by the same in-process engine:
 
 ```bash
 pip install onecomp[openhands]
@@ -134,12 +162,12 @@ pip install onecomp[openhands]
 
 ```python
 from openhands.sdk import Agent, Tool
+from openhands.tools.terminal import TerminalTool
 from onecomp.compaction.adapters.openhands import OpenHandsArcCondenser
 
 condenser = OpenHandsArcCondenser(
     max_size=120,
     max_tokens=100_000,
-    summary_max_chars=24_000,
     recall_max_chars=20_000,
     wal_path="/secure/onecomp-archive/openhands-agent.sqlite3",
 )
@@ -147,23 +175,15 @@ condenser = OpenHandsArcCondenser(
 agent = Agent(
     llm=llm,
     condenser=condenser,
-    tools=[
-        Tool(name="TerminalTool"),
-        Tool(
-            name="OpenHandsArcRecallTool",
-            params={"runtime_id": condenser.runtime_id},
-        ),
-        Tool(
-            name="OpenHandsArcListTool",
-            params={"runtime_id": condenser.runtime_id},
-        ),
-    ],
+    tools=[Tool(name=TerminalTool.name), *condenser.tools()],
 )
 ```
 
-`max_tokens` is evaluated with OpenHands' own model-aware token counter. When a
-strict summary cap leaves a bare or omitted handle, `arc_list_observations` searches
-the original command/path and supplies the id for `arc_recall`. The WAL is
+`max_tokens` is evaluated with OpenHands' own model-aware token counter.
+`arc_recall` with `recall_kind="search"` finds lines in an archived output and
+`recall_kind="lines"` reads them, paging long reads. When the summary no longer
+lists an output, `arc_list_observations` finds it by command or path, newest
+first, and supplies the id for `arc_recall`. The WAL is
 required if the agent/condenser will be serialised and restored in another process;
 without it, the lossless store is intentionally process-local.
 
@@ -197,63 +217,34 @@ the OpenHands model view.
 
 ## Claude Code PostToolUse adapter
 
-Claude Code can replace a completed tool result before the model sees it. Install
-OneComp's entry points, put the environment's `bin` directory on `PATH`, and add a
-project or user hook:
+Claude Code (2.1.121 or later) can replace a completed tool result before the
+model sees it. Add the hook with one command:
 
-```json
-{
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Bash|Read|Grep|Glob",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/onecomp/.venv/bin/onecomp-arc-hook --platform claude"
-          }
-        ]
-      }
-    ]
-  }
-}
+```bash
+onecomp-arc install --host claude
 ```
 
-Set `ONECOMP_ARC_HOOK_ROOT` to a private persistence directory before starting
-Claude Code. Long results are stored there with directory/file modes 0700/0600 and
-replaced by a citation. The citation's `onecomp-arc-recall` command prints the exact
-stored JSON/text response when its middle is needed. Add additional matchers only
-after validating that the replacement has the same output shape as that tool; unknown
-structured shapes deliberately pass through unchanged.
+Long Bash results are stored in a private per-session archive and replaced by a
+citation. The citation's `onecomp-arc-recall` command prints matching lines
+(`--grep`), a line span (`--lines`), an exact character range (`--range`), or
+the whole output. Tool shapes that the adapter does not know pass through
+unchanged. See the [ARC guide](arc-compaction.md#agent-host-integration) for
+the written entry, the host's limits, and `uninstall`.
 
 ## Codex replacement hook and command boundary
 
 Current Codex replaces a completed tool result with PostToolUse block feedback.
-OneComp's default `replace` mode uses this contract after the archive commit.
-The standalone wrapper remains a version-independent alternative:
+OneComp's default `replace` mode uses this contract after the archive commit:
+
+```bash
+onecomp-arc install --host codex   # then trust the hook in codex /hooks
+```
+
+The installer also allows the read-only recall command with a Codex execpolicy
+rule. The standalone wrapper remains a version-independent alternative:
 
 ```bash
 onecomp-arc --config .onecomp/compaction/config.json run -- pytest -q
-```
-
-A minimal hook entry is:
-
-```json
-{
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "^Bash$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/onecomp/.venv/bin/onecomp-arc-hook --platform codex"
-          }
-        ]
-      }
-    ]
-  }
-}
 ```
 
 The default `--codex-result-mode replace` returns `decision: block` with the
@@ -402,7 +393,7 @@ methods are:
 
 | Method | Behaviour |
 |--------|-----------|
-| `initialize` | Negotiates supported MCP versions through `2025-11-25`, then returns server info and a `tools` capability. |
+| `initialize` | Negotiates supported MCP versions through `2025-11-25`, then returns server info and a `tools` capability. With `2025-03-26`, the one revision that has them, JSON-RPC batches are served in order. |
 | `notifications/*` | Accepted and ignored (notifications never get a response). |
 | `ping` | Returns `{}`. |
 | `tools/list` | Returns the `ToolDefinition` entries (name, description, `inputSchema`). |
@@ -412,7 +403,8 @@ methods are:
 Error handling distinguishes protocol errors from tool failures:
 
 - Malformed JSON → `-32700 Parse error` with `id: null`.
-- Non-object message or missing `method` → `-32600 Invalid request`.
+- Non-object message, an empty batch, a `jsonrpc` other than `"2.0"`, or missing `method` →
+  `-32600 Invalid request`, with the request's `id` when it can be read.
 - Unknown tool, non-object `params`/`arguments`, or arguments that do not match the handler
   signature (checked up front with `inspect.signature().bind`) → `-32602 Invalid params`.
 - An exception raised *inside* a tool handler is **not** a protocol error: it is returned as a

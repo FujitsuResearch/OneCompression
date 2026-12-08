@@ -7,60 +7,84 @@ Copyright 2025-2026 Fujitsu Ltd.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
+import math
 from pathlib import Path
+
+from ..config import CompactionConfig
+from ..recovery import GREP_EXAMPLE
+from ..stdio import write_text_atomically
+from .hooks import parse_hook_options
+
+_INLINE_MAX_CHARS = CompactionConfig.inline_max_chars
 
 
 def render_plugin(
     *,
     python_executable: str = "python3",
-    result_max_chars: int = 500,
+    inline_max_chars: int = _INLINE_MAX_CHARS,
     max_archive_bytes: int = 0,
+    hook_timeout_seconds: float = 0,
 ) -> str:
     """Render a TypeScript plugin using the host's documented mutable output.
 
     The generated plugin calls OneComp after each tool execution. Long output
     is committed before ``output.output`` is replaced, while short output is
     left untouched. A compaction hook adds the exact-recall protocol to the
-    host's compaction prompt.
+    host's compaction prompt. ``hook_timeout_seconds`` bounds one hook call
+    (``0``: no limit; the hook's own archive waits are bounded); a call that
+    runs out keeps the original output.
     """
     if not isinstance(python_executable, str) or not python_executable:
         raise ValueError("python_executable must be a non-empty string")
-    if (
-        not isinstance(result_max_chars, int)
-        or isinstance(result_max_chars, bool)
-        or result_max_chars < 0
+    # Rendered into TypeScript as written, so only an integer is a number there.
+    for name, value in (
+        ("inline_max_chars", inline_max_chars),
+        ("max_archive_bytes", max_archive_bytes),
     ):
-        raise ValueError("result_max_chars must be a non-negative integer")
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"{name} must be an integer")
     if (
-        not isinstance(max_archive_bytes, int)
-        or isinstance(max_archive_bytes, bool)
-        or max_archive_bytes < 0
+        not isinstance(hook_timeout_seconds, (int, float))
+        or isinstance(hook_timeout_seconds, bool)
+        or not 0 <= hook_timeout_seconds < math.inf
     ):
-        raise ValueError("max_archive_bytes must be a non-negative integer")
+        raise ValueError("hook_timeout_seconds must be a finite non-negative number")
+    # The options the generated plugin passes to the hook, checked as the hook
+    # will parse them.
+    hook_options = [
+        "--platform",
+        "opencode",
+        "--inline-max-chars",
+        str(inline_max_chars),
+        "--max-archive-bytes",
+        str(max_archive_bytes),
+    ]
+    try:
+        parse_hook_options(hook_options)
+    except SystemExit as exc:
+        raise ValueError(f"invalid hook options: {' '.join(hook_options)}") from exc
     python_literal = json.dumps(python_executable)
     return f"""import type {{ Plugin }} from "@opencode-ai/plugin"
 
 const pythonExecutable = {python_literal}
-const resultMaxChars = {result_max_chars}
+const inlineMaxChars = {inline_max_chars}
 const maxArchiveBytes = {max_archive_bytes}
-const hookTimeoutMs = 30_000
+const hookTimeoutMs = {round(hook_timeout_seconds * 1000)}
 
 async function compact(payload: unknown): Promise<Record<string, unknown>> {{
   const process = Bun.spawn(
     [pythonExecutable, "-m", "onecomp.compaction.adapters.hooks", "hook",
-     "--platform", "opencode", "--result-max-chars", String(resultMaxChars),
+     "--platform", "opencode", "--inline-max-chars", String(inlineMaxChars),
      "--max-archive-bytes", String(maxArchiveBytes)],
     {{ stdin: "pipe", stdout: "pipe", stderr: "inherit" }},
   )
   process.stdin.write(JSON.stringify(payload))
   process.stdin.end()
   let timedOut = false
-  const timeout = setTimeout(() => {{
+  const timeout = hookTimeoutMs > 0 ? setTimeout(() => {{
     timedOut = true
     process.kill()
-  }}, hookTimeoutMs)
+  }}, hookTimeoutMs) : undefined
   try {{
     const stdout = await new Response(process.stdout).text()
     if (timedOut || (await process.exited) !== 0) return {{}}
@@ -74,7 +98,7 @@ async function compact(payload: unknown): Promise<Record<string, unknown>> {{
 
 export const OneCompCompaction: Plugin = async () => ({{
   "tool.execute.after": async (input, output) => {{
-    if (typeof output.output !== "string" || output.output.length <= resultMaxChars) return
+    if (typeof output.output !== "string" || output.output.length <= inlineMaxChars) return
     try {{
       const response = await compact({{
         session_id: input.sessionID,
@@ -93,8 +117,9 @@ export const OneCompCompaction: Plugin = async () => ({{
   "experimental.session.compacting": async (_input, output) => {{
     if (!Array.isArray(output.context)) return
     output.context.push(
-      "OneComp preserves large tool results under §<id>. Use the configured " +
-      "onecomp-arc-recall command for exact bounded recovery; never guess from a preview.",
+      "Results that start with [onecomp ARC] were archived exactly. To read the part " +
+      "they omit, run the onecomp-arc-recall command they name with --lines=FIRST:LAST " +
+      "or {GREP_EXAMPLE}; never guess omitted content.",
     )
   }},
 }})
@@ -105,55 +130,21 @@ def write_plugin(
     path: str | Path,
     *,
     python_executable: str = "python3",
-    result_max_chars: int = 500,
+    inline_max_chars: int = _INLINE_MAX_CHARS,
     max_archive_bytes: int = 0,
+    hook_timeout_seconds: float = 0,
     overwrite: bool = False,
 ) -> Path:
     """Atomically write a generated plugin without overwriting by default."""
     destination = Path(path).expanduser()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() and not overwrite:
-        raise FileExistsError(f"integration file already exists: {destination}")
     payload = render_plugin(
         python_executable=python_executable,
-        result_max_chars=result_max_chars,
+        inline_max_chars=inline_max_chars,
         max_archive_bytes=max_archive_bytes,
+        hook_timeout_seconds=hook_timeout_seconds,
     )
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = -1
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if overwrite:
-            os.replace(temporary, destination)
-        else:
-            try:
-                os.link(temporary, destination)
-            except FileExistsError as exc:
-                raise FileExistsError(f"integration file already exists: {destination}") from exc
-            temporary.unlink()
-        _fsync_directory(destination.parent)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
+    write_text_atomically(destination, payload, overwrite=overwrite)
     return destination.resolve()
-
-
-def _fsync_directory(path: Path) -> None:
-    try:
-        descriptor = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 __all__ = ["render_plugin", "write_plugin"]

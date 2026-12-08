@@ -155,7 +155,105 @@ def test_legacy_migration_preserves_old_citations_and_is_resumable(tmp_path, mon
 
         repeated = migrate_experimental_wal(wal, archive)
         assert repeated.loaded == 2
+        assert repeated.aliases_registered == 0
         assert archive.count == 2
+
+
+def test_a_legacy_id_shared_by_two_sessions_names_the_same_output(tmp_path):
+    shared = {"obs_id": "abd30a6e", "cmd_signature": "git status", "full_content": "clean\n"}
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    _write_rows(
+        first, [shared, {"obs_id": "71fdff4a", "cmd_signature": "echo", "full_content": "a"}]
+    )
+    _write_rows(
+        second, [shared, {"obs_id": "0e3b9c1d", "cmd_signature": "echo", "full_content": "b"}]
+    )
+    with SQLiteObservationArchive(tmp_path / "formal.db") as archive:
+        migrate_experimental_wal(first, archive)
+        named = archive.alias_target("abd30a6e")
+
+        dry = migrate_experimental_wal(second, archive, dry_run=True)
+        real = migrate_experimental_wal(second, archive)
+
+        assert dry == real
+        assert (real.loaded, real.already_present, real.aliases_registered) == (2, 0, 1)
+        assert archive.count == 4
+        assert archive.alias_target("abd30a6e") == named
+        assert archive.get("0e3b9c1d").full_content == "b"
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_a_legacy_id_naming_other_content_is_a_conflict(tmp_path, dry_run):
+    row = {"obs_id": "abd30a6e", "cmd_signature": "git status", "full_content": "clean"}
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    _write_rows(first, [row])
+    _write_rows(second, [{**row, "full_content": "dirty"}])
+    with SQLiteObservationArchive(tmp_path / "formal.db") as archive:
+        migrate_experimental_wal(first, archive)
+        with pytest.raises(LegacyMigrationError, match="another observation"):
+            migrate_experimental_wal(second, archive, dry_run=dry_run)
+        assert archive.count == 1
+        assert archive.get("abd30a6e").full_content == "clean"
+
+
+def _write_rows(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def test_a_dry_run_reports_what_the_import_returns(tmp_path):
+    rows = [
+        {"obs_id": "deadbeef", "cmd_signature": "a", "full_content": "one"},
+        {"obs_id": "cafebabe", "cmd_signature": "b", "full_content": "two"},
+        {"obs_id": "feedface", "cmd_signature": "c", "full_content": "x" * 40},
+        {"obs_id": "abad1dea", "cmd_signature": "d", "full_content": "four"},
+    ]
+    wal = tmp_path / "old.jsonl"
+    _write_rows(wal, rows[:2])
+    with SQLiteObservationArchive(tmp_path / "formal.db", max_archive_bytes=30) as archive:
+        migrate_experimental_wal(wal, archive, migration_id="run")
+        # Line 2 now differs from what this import committed, line 3 is beyond
+        # the quota, and an unrelated observation took the alias of line 5.
+        _write_rows(wal, [rows[0], {**rows[1], "full_content": "changed"}, *rows[2:]])
+        with wal.open("a") as stream:
+            stream.write(
+                json.dumps({"obs_id": "0badf00d", "cmd_signature": "e", "full_content": "5"})
+            )
+        archive.register_alias("0badf00d", archive.append("other", "x").obs_id)
+        before = archive.count
+
+        dry = migrate_experimental_wal(
+            wal, archive, strict=False, dry_run=True, migration_id="run"
+        )
+        assert archive.count == before
+        real = migrate_experimental_wal(wal, archive, strict=False, migration_id="run")
+
+    assert dry == real
+    # Line 1's alias was registered by the first run, so only line 4's is new.
+    assert (real.loaded, real.already_present, real.skipped, real.aliases_registered) == (
+        2,
+        1,
+        3,
+        1,
+    )
+    assert [error.split(":")[0] for error in real.errors] == ["line 2", "line 3", "line 5"]
+
+
+def test_a_repeated_import_reports_the_rows_it_found(tmp_path):
+    wal = tmp_path / "old.jsonl"
+    _write_rows(wal, [{"cmd_signature": "a", "full_content": "one"}])
+    with SQLiteObservationArchive(tmp_path / "formal.db") as archive:
+        first = migrate_experimental_wal(wal, archive)
+        _write_rows(
+            wal,
+            [
+                {"cmd_signature": "a", "full_content": "one"},
+                {"cmd_signature": "b", "full_content": "two"},
+            ],
+        )
+        second = migrate_experimental_wal(wal, archive)
+
+    assert (first.loaded, first.already_present) == (1, 0)
+    assert (second.loaded, second.already_present) == (2, 1)
 
 
 def test_migration_identity_survives_an_appended_source_file(tmp_path):
@@ -222,6 +320,29 @@ def test_migration_strict_mode_validates_before_writing(tmp_path):
         assert report.loaded == 1
         assert report.skipped == 1
         assert archive.get("deadbeef").full_content == "body"
+
+
+def test_a_strict_import_that_fails_mid_file_leaves_the_archive_as_it_was(tmp_path):
+    wal = tmp_path / "broken.jsonl"
+    _write_rows(
+        wal,
+        [
+            {"obs_id": "deadbeef", "cmd_signature": "cmd", "full_content": "body"},
+            {"obs_id": "cafebabe", "cmd_signature": "cmd", "full_content": 7},
+            {"obs_id": "feedface", "cmd_signature": "late", "full_content": "never read"},
+        ],
+    )
+    path = tmp_path / "formal.db"
+    with SQLiteObservationArchive(path) as archive:
+        kept = archive.append("kept", "before the import")
+        with pytest.raises(LegacyMigrationError, match="line 2"):
+            migrate_experimental_wal(wal, archive)
+        assert archive.known_ids() == [kept.obs_id]
+        assert archive.alias_target("deadbeef") is None
+        assert archive.stats().body_bytes == len("before the import")
+
+    with SQLiteObservationArchive(path) as reopened:
+        assert reopened.append("after", "next").sequence == kept.sequence + 1
 
 
 def test_lenient_migration_rolls_back_an_alias_conflict_row(tmp_path):

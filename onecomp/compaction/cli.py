@@ -11,7 +11,9 @@ import json
 import os
 import queue
 import shlex
+import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,29 +21,55 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TextIO
 
+from .adapters.hooks import add_hook_options, add_hook_root_argument, recall_page_chars
 from .adapters.opencode import write_plugin
 from .config import CompactionConfig
 from .formal import (
+    ArcCoreService,
     FormalArcError,
-    format_citation,
+    OccurrenceIdConfig,
     format_metadata,
     migrate_experimental_wal,
 )
+from .install import apply_hook
+from .recovery import (
+    GREP_EXAMPLE,
+    Shell,
+    add_search_arguments,
+    answer_recall,
+    citation_is_shorter,
+    current_shell,
+    entry_point_argv,
+    excerpt_bounds,
+    host_citation,
+    portable_path,
+    render_command,
+    unrecognized_arguments,
+)
 from .runner import CompactionRunner
+from .stdio import (
+    read_stdin_bytes,
+    use_utf8_stdio,
+    write_stdout_exact,
+    write_text_atomically,
+)
 
 DEFAULT_CONFIG = Path(".onecomp/compaction/config.json")
 
 
 def main(argv: Optional[list[str]] = None) -> None:
     """Run the ``onecomp-arc`` command."""
+    use_utf8_stdio()
     parser = _parser()
     arguments = list(sys.argv[1:] if argv is None else argv)
-    args = parser.parse_args(_normalize_config_option(arguments))
+    args, extra = parser.parse_known_args(_normalize_config_option(arguments))
+    if extra:
+        parser.error(unrecognized_arguments(extra, getattr(args, "grep", None)))
     try:
         result = args.handler(args)
-    except (FormalArcError, OSError, RuntimeError, TypeError, ValueError) as exc:
+    except (FormalArcError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
         parser.exit(2, f"onecomp-arc: {type(exc).__name__}: {exc}\n")
     if result is not None:
         _print_json(result)
@@ -61,15 +89,36 @@ def _parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     init = subparsers.add_parser("init", help="create a private persistent archive")
-    init.add_argument("--max-archive-bytes", type=int, default=0)
-    init.add_argument("--max-recall-units", type=int, default=4096)
-    init.add_argument("--summary-max-chars", type=int, default=24_000)
-    init.add_argument("--result-max-chars", type=int, default=500)
+    for option in (
+        "max_archive_bytes",
+        "max_recall_units",
+        "inline_max_chars",
+        "citation_head_chars",
+        "citation_tail_chars",
+    ):
+        init.add_argument(
+            "--" + option.replace("_", "-"),
+            type=int,
+            default=getattr(CompactionConfig, option),
+            help=f"CompactionConfig.{option} (default: %(default)s)",
+        )
+    init.add_argument(
+        "--result-max-chars",
+        type=int,
+        help="keep old results at most this long verbatim in a summary "
+        "(default: each one whose citation would not be shorter)",
+    )
+    init.add_argument(
+        "--summary-max-chars",
+        type=int,
+        help="bound a summary to this many characters, 0 for no bound "
+        "(default: one page, --inline-max-chars)",
+    )
     init.add_argument(
         "--durability",
         choices=("full", "normal"),
-        default="full",
-        help="SQLite durability policy (default: full)",
+        default=CompactionConfig.durability,
+        help="SQLite durability policy (default: %(default)s)",
     )
     init.set_defaults(handler=_init)
 
@@ -80,14 +129,14 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--threshold",
         type=int,
-        help="archive output above this character count (default: configured result_max_chars)",
+        help="archive output above this character count (default: configured inline_max_chars)",
     )
     run.add_argument("--timeout", type=float, help="kill the command after this many seconds")
     run.add_argument(
         "--max-output-bytes",
         type=int,
-        default=64 * 1024 * 1024,
-        help="fail open above this captured size (default: 64 MiB)",
+        default=0,
+        help="stream output unarchived once it exceeds this many bytes (default: 0, unlimited)",
     )
     run.add_argument(
         "--tee",
@@ -96,6 +145,15 @@ def _parser() -> argparse.ArgumentParser:
         help="stream command progress to stderr (default: enabled on an interactive stderr)",
     )
     run.add_argument("--tag", action="append", default=[])
+    run.add_argument(
+        "--recall-shell",
+        choices=("posix", "powershell"),
+        default=None,
+        help=(
+            "quote the recall commands in the citation for this shell "
+            "(default: PowerShell on Windows unless run from Git Bash, else posix)"
+        ),
+    )
     run.add_argument("argv", nargs=argparse.REMAINDER, metavar="-- COMMAND [ARG ...]")
     run.set_defaults(handler=_run)
 
@@ -103,13 +161,19 @@ def _parser() -> argparse.ArgumentParser:
         "guide",
         help="print a concise integration guide for a coding agent",
     )
-    guide.add_argument("--host", choices=("codex", "generic"), default="generic")
+    guide.add_argument("--host", choices=("claude", "codex", "generic"), default="generic")
     guide.set_defaults(handler=_guide)
 
     doctor = subparsers.add_parser("doctor", help="verify config, permissions, and checksums")
     doctor.set_defaults(handler=_doctor)
 
     status = subparsers.add_parser("status", help="show body-free archive accounting")
+    status.add_argument(
+        "--hooks",
+        action="store_true",
+        help="report the hook's session archives instead, most recent first",
+    )
+    add_hook_root_argument(status)
     status.set_defaults(handler=_status)
 
     record = subparsers.add_parser("record", help="commit one exact observation occurrence")
@@ -129,11 +193,25 @@ def _parser() -> argparse.ArgumentParser:
     catalog.add_argument("--tag")
     catalog.set_defaults(handler=_catalog)
 
-    recall = subparsers.add_parser("recall", help="perform explicit bounded exact recovery")
+    recall = subparsers.add_parser(
+        "recall",
+        help="print an archived output: metadata, from the top, a part, or matching lines",
+    )
     recall.add_argument("obs_id")
-    recall.add_argument("--kind", choices=("full", "meta", "chunk", "range"), default="meta")
+    recall.add_argument(
+        "--kind",
+        choices=("full", "meta", "chunk", "range"),
+        default="meta",
+        help="meta (default) prints metadata; full prints from the top, paged",
+    )
     recall.add_argument("--chunk-index", type=int)
-    recall.add_argument("--range", dest="char_range")
+    recall.add_argument(
+        "--range",
+        dest="char_range",
+        metavar="START:END",
+        help="print characters START..END (0-based, END excluded; END may pass the end)",
+    )
+    add_search_arguments(recall)
     recall.set_defaults(handler=_recall)
 
     export = subparsers.add_parser("export", help="export JSON; bodies are redacted by default")
@@ -156,10 +234,69 @@ def _parser() -> argparse.ArgumentParser:
     plugin.add_argument("--host", choices=("opencode",), required=True)
     plugin.add_argument("--output", type=Path, required=True)
     plugin.add_argument("--python", default=sys.executable)
-    plugin.add_argument("--result-max-chars", type=int, default=500)
-    plugin.add_argument("--max-archive-bytes", type=int, default=0)
+    plugin.add_argument(
+        "--inline-max-chars",
+        type=int,
+        default=CompactionConfig.inline_max_chars,
+        help="archive tool outputs longer than this (default: %(default)s)",
+    )
+    # 1.5.0's name for the threshold, which scripts that generate plugins may use.
+    plugin.add_argument(
+        "--result-max-chars",
+        dest="inline_max_chars",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    plugin.add_argument(
+        "--hook-timeout",
+        type=float,
+        default=0,
+        help="seconds before the plugin gives up on the hook and keeps the output "
+        "(default: 0, no limit)",
+    )
+    plugin.add_argument(
+        "--max-archive-bytes", type=int, default=CompactionConfig.max_archive_bytes
+    )
     plugin.add_argument("--force", action="store_true", help="replace an existing output file")
     plugin.set_defaults(handler=_plugin)
+
+    for name, summary in (
+        ("install", "add the ARC PostToolUse hook to Claude Code or Codex"),
+        ("uninstall", "remove the ARC PostToolUse hook from Claude Code or Codex"),
+    ):
+        host = subparsers.add_parser(name, help=summary, description=summary)
+        host.add_argument("--host", choices=("claude", "codex"), required=True)
+        host.add_argument(
+            "--scope",
+            choices=("user", "project"),
+            default="user",
+            help="user settings (default) or this project's local settings",
+        )
+        host.add_argument("--project-dir", type=Path, help="project for --scope project")
+        host.add_argument(
+            "--dry-run", action="store_true", help="print the resulting settings only"
+        )
+        if name == "install":
+            host.add_argument(
+                "--host-executable", help="host CLI used for the version check (default: PATH)"
+            )
+            host.add_argument(
+                "--codex-output-limit",
+                type=int,
+                metavar="TOKENS",
+                help="set Codex's tool_output_token_limit, so the hook receives whole outputs",
+            )
+            hook_options = host.add_argument_group(
+                "hook options", "written into the hook command; also accepted after --"
+            )
+            host.set_defaults(hook_settings=add_hook_options(hook_options, defaults=False))
+            host.add_argument(
+                "hook_args",
+                nargs=argparse.REMAINDER,
+                help="onecomp-arc-hook options after --, e.g. -- --inline-max-chars 12000",
+            )
+        host.set_defaults(handler=_install, remove=name == "uninstall")
     return parser
 
 
@@ -182,22 +319,24 @@ def _init(args: argparse.Namespace) -> dict[str, Any]:
         max_recall_units=args.max_recall_units,
         summary_max_chars=args.summary_max_chars,
         result_max_chars=args.result_max_chars,
+        inline_max_chars=args.inline_max_chars,
+        citation_head_chars=args.citation_head_chars,
+        citation_tail_chars=args.citation_tail_chars,
         durability=args.durability,
     )
     with CompactionRunner(config):
         pass
-    _atomic_write_text(
+    write_text_atomically(
         config_path,
         json.dumps(config.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         overwrite=False,
+        private=True,
     )
     return {
         "created": True,
         "config": str(config_path),
         "archive": str(archive_path),
-        "next": (
-            f"onecomp-arc --config {shlex.quote(str(config_path))} " "run -- COMMAND [ARG ...]"
-        ),
+        "next": _arc_command(config_path, "run", "--") + " COMMAND [ARG ...]",
     }
 
 
@@ -213,12 +352,12 @@ def _run(args: argparse.Namespace) -> None:
         raise ValueError("--threshold must be a non-negative integer")
     if args.timeout is not None and args.timeout <= 0:
         raise ValueError("--timeout must be positive")
-    if args.max_output_bytes <= 0:
-        raise ValueError("--max-output-bytes must be a positive integer")
+    if args.max_output_bytes < 0:
+        raise ValueError("--max-output-bytes must be a non-negative integer (0 = unlimited)")
 
     with tempfile.TemporaryFile(mode="w+b") as capture:
         returncode, timed_out, oversized = _capture_command(
-            command,
+            _resolve_program(command),
             capture,
             timeout=args.timeout,
             tee=sys.stderr.isatty() if args.tee is None else args.tee,
@@ -230,78 +369,116 @@ def _run(args: argparse.Namespace) -> None:
         if oversized:
             _finish_command(returncode)
             return
-        capture.seek(0)
-        raw = capture.read()
-
-    try:
-        content = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        print(
-            "onecomp-arc: output is not UTF-8; preserving original bytes without archival",
-            file=sys.stderr,
-        )
-        _write_raw(raw)
-        _finish_command(returncode)
-        return
-    threshold = config.result_max_chars if args.threshold is None else args.threshold
-    if len(content) <= threshold:
-        _write_raw(raw)
-        _finish_command(returncode)
-        return
-
-    try:
-        with CompactionRunner(config) as runner:
-            record = runner.record_observation(
-                command=shlex.join(command),
-                content=content,
-                source_key=f"standalone:{os.getpid()}:{time.time_ns()}",
-                returncode=returncode,
-                tags=["standalone-run", *args.tag],
-                extra={"argv": command, "timed_out": timed_out},
+        try:
+            capture.seek(0)
+            raw = capture.read()
+            content = raw.decode("utf-8", errors="strict")
+        except (UnicodeDecodeError, MemoryError) as exc:
+            reason = "is not UTF-8" if isinstance(exc, UnicodeDecodeError) else "does not fit"
+            print(
+                f"onecomp-arc: output {reason}; preserving original bytes without archival",
+                file=sys.stderr,
             )
-    except (FormalArcError, OSError, RuntimeError, TypeError, ValueError) as exc:
-        print(
-            f"onecomp-arc: archival failed, preserving full output: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
+            raw = content = None
+            capture.seek(0)
+            _copy_raw(capture)
+            _finish_command(returncode)
+            return
+        threshold = config.inline_max_chars if args.threshold is None else args.threshold
+        head_end, tail_start = excerpt_bounds(
+            content, config.citation_head_chars, config.citation_tail_chars
         )
-        _write_raw(raw)
-        _finish_command(returncode)
-        return
+        shell = args.recall_shell or current_shell()
 
-    config_path = args.config.expanduser().resolve()
-    citation = format_citation(record)
-    recall_prefix = (
-        f"onecomp-arc --config {shlex.quote(str(config_path))} " f"recall {record.obs_id}"
-    )
-    print(
-        f"{citation}\n<standalone_recovery>Exact output: `{recall_prefix} --kind full`; "
-        f"bounded recovery: `{recall_prefix} --kind chunk --chunk-index 0` or "
-        f"`{recall_prefix} --kind range --range START:END`.</standalone_recovery>"
-    )
+        def citation_for(obs_id: str) -> str:
+            return host_citation(
+                content,
+                recall=_arc_command(args.config, "recall", obs_id, shell=shell),
+                head_chars=config.citation_head_chars,
+                tail_chars=config.citation_tail_chars,
+                page_chars=recall_page_chars(config.inline_max_chars),
+                status=f"exit {returncode}" + (", timed out" if timed_out else ""),
+                shell=shell,
+            )
+
+        id_chars = OccurrenceIdConfig(
+            max_occurrences=config.max_occurrences, fingerprint_bits=config.fingerprint_bits
+        ).id_hex_chars
+        if (
+            len(content) <= threshold
+            or tail_start <= head_end
+            or not citation_is_shorter(content, citation_for, id_chars)
+        ):
+            _write_raw(raw)
+            _finish_command(returncode)
+            return
+
+        try:
+            with CompactionRunner(config) as runner:
+                record = runner.record_observation(
+                    command=shlex.join(command),
+                    content=content,
+                    returncode=returncode,
+                    tags=["standalone-run", *args.tag],
+                    extra={"argv": command, "timed_out": timed_out},
+                )
+        except (
+            FormalArcError,
+            MemoryError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+            sqlite3.Error,
+        ) as exc:
+            print(
+                "onecomp-arc: archival failed, preserving full output: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            _write_raw(raw)
+            _finish_command(returncode)
+            return
+
+    print(citation_for(record.obs_id))
     _finish_command(returncode)
 
 
 def _guide(args: argparse.Namespace) -> None:
-    config_path = args.config.expanduser().resolve()
-    executable = f"onecomp-arc --config {shlex.quote(str(config_path))} run -- COMMAND [ARG ...]"
-    host_note = (
-        "Current Codex PostToolUse hooks can replace completed output with an ARC citation. "
-        "This wrapper remains a version-independent command boundary."
-        if args.host == "codex"
-        else "Use this wrapper at the command-execution boundary."
+    """Print agent-facing rules, for example for AGENTS.md or CLAUDE.md."""
+    citation_rules = (
+        "- A result with an `[onecomp ARC] Output archived exactly` note stands in for a "
+        "long output. The lines it shows are exact; the omitted part is not lost.\n"
+        "- To read the omitted part or search all of it, run the commands the result names, "
+        f"as written, adding `--lines=FIRST:LAST` or `{GREP_EXAMPLE}` at the end. A long read "
+        "comes in pages; each page ends with the command for the next one.\n"
+        f"- Prefer `{GREP_EXAMPLE}` (with `--context=N`) over reading everything.\n"
     )
+    if args.host == "codex":
+        citation_rules += (
+            "- In PowerShell, do not add `&` or quotes to these commands: Codex's command "
+            "policy allows them only as written.\n"
+        )
+    intro = "Use this wrapper at the command-execution boundary."
+    if args.host in ("claude", "codex"):
+        intro = (
+            f"A PostToolUse hook (`onecomp-arc install --host {args.host}`) archives long "
+            + ("shell, Read and Grep results" if args.host == "claude" else "shell results")
+            + " verbatim and replaces them with an exact excerpt. The wrapper "
+            "does the same where the hook does not apply"
+            + (
+                ", such as failing commands: Claude Code shows only the start of a failed "
+                "command's output"
+                if args.host == "claude"
+                else ""
+            )
+            + "."
+        )
+    run = _arc_command(args.config, "run", "--", shell=current_shell())
     sys.stdout.write(
-        "# OneComp context compaction\n\n"
-        f"{host_note}\n\n"
-        "- Run commands expected to produce large output with:\n"
-        f"  `{executable}`\n"
-        "- Run interactive commands and commands requiring a TTY directly.\n"
-        "- A short result passes through unchanged. A long result becomes a bounded "
-        "citation only after the exact UTF-8 output commits to SQLite.\n"
-        "- Follow the citation's `recall --kind chunk` or `--kind range` command when "
-        "exact middle content is needed. Never treat citation previews as authoritative.\n"
-        "- Preserve the command's exit status; a citation with a nonzero return code is "
-        "still a failed command.\n"
+        f"# OneComp context compaction\n\n{intro}\n\n"
+        f"- Run commands expected to produce large output with `{run} COMMAND [ARG ...]`.\n"
+        "- Run interactive commands and commands requiring a TTY directly.\n" + citation_rules
     )
 
 
@@ -310,30 +487,43 @@ def _doctor(args: argparse.Namespace) -> dict[str, Any]:
     with CompactionRunner(config) as runner:
         assert runner.archive is not None
         verified = runner.archive.verify_all()
-        private_config = _permission_bits(args.config) in (None, 0o600)
-        private_archive = _permission_bits(Path(runner.archive.path)) in (None, 0o600)
-        return {
-            "ok": private_config and private_archive,
+        private_config = _is_private(args.config)
+        private_archive = _is_private(Path(runner.archive.path))
+        report = {
+            "ok": private_config is not False and private_archive is not False,
             "profile": runner.profile,
             "verified_observations": verified,
             "config_private": private_config,
             "archive_private": private_archive,
             "status": runner.status(),
         }
+        if os.name != "posix":
+            # NTFS access is governed by ACLs, which mode bits do not describe.
+            report["permissions_note"] = (
+                "file modes are not checked on this platform; restrict the archive "
+                "directory with filesystem ACLs"
+            )
+        return report
 
 
 def _status(args: argparse.Namespace) -> dict[str, Any]:
+    if args.hooks or args.hook_root:
+        from .adapters.hooks import session_archives  # pylint: disable=import-outside-toplevel
+
+        return session_archives(args.hook_root)
     with CompactionRunner(_load_config(args.config)) as runner:
         return runner.status()
 
 
 def _record(args: argparse.Namespace) -> dict[str, Any]:
+    # Decode bytes directly: text-mode reads would apply the locale codec and
+    # normalize CRLF, so the archived checksum would differ from the file's.
     if args.content_file is None:
         body = args.content
     elif str(args.content_file) == "-":
-        body = sys.stdin.read()
+        body = read_stdin_bytes().decode("utf-8")
     else:
-        body = args.content_file.expanduser().read_text(encoding="utf-8")
+        body = args.content_file.expanduser().read_bytes().decode("utf-8")
     with CompactionRunner(_load_config(args.config)) as runner:
         record = runner.record_observation(
             command=args.command,
@@ -368,25 +558,39 @@ def _catalog(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _recall(args: argparse.Namespace) -> Optional[dict[str, Any]]:
-    with CompactionRunner(_load_config(args.config)) as runner:
-        assert runner.service is not None
-        service = runner.service
-        if args.kind == "meta":
-            return {"kind": "meta", "content": format_metadata(service.metadata(args.obs_id))}
-        if args.kind == "full":
-            body = service.recall_full(args.obs_id)
-        elif args.kind == "chunk":
+    if args.kind == "meta" and args.char_range is not None:
+        args.kind = "range"
+    if args.kind == "meta" and args.chunk_index is not None:
+        args.kind = "chunk"
+    config = _load_config(args.config)
+    with CompactionRunner(config) as runner:
+        assert runner.archive is not None
+        # Shell recalls page at the size the wrapper leaves inline, like hook
+        # recalls; the configured max_recall_units bounds in-context recalls.
+        service = ArcCoreService(
+            runner.archive,
+            max_recall_units=recall_page_chars(config.inline_max_chars),
+        )
+        if args.kind == "chunk":
             if args.chunk_index is None:
                 raise ValueError("--kind chunk requires --chunk-index")
-            body = service.recall_text_chunk(args.obs_id, args.chunk_index).text
+            body: Optional[str] = service.recall_text_chunk(args.obs_id, args.chunk_index).text
+            note = None
         else:
-            if args.char_range is None:
+            if args.kind == "range" and args.char_range is None:
                 raise ValueError("--kind range requires --range START:END")
-            start, end = _parse_range(args.char_range)
-            body = service.recall_range(args.obs_id, start, end)
-    # Exact bodies go to stdout without JSON escaping so shell redirection is
-    # lossless. Metadata remains structured and body-free.
-    sys.stdout.write(body)
+            recall = _arc_command(args.config, "recall", args.obs_id, shell=current_shell())
+            body, note = answer_recall(
+                service, args.obs_id, args, recall=recall, whole=args.kind == "full"
+            )
+            if body is None:
+                return {"kind": "meta", "content": format_metadata(service.metadata(args.obs_id))}
+    # Exact bodies go to stdout as UTF-8 bytes without JSON escaping or newline
+    # translation, so shell redirection is lossless on every platform.
+    write_stdout_exact(body)
+    if note:
+        sys.stdout.flush()
+        print(note, file=sys.stderr)
     return None
 
 
@@ -408,7 +612,6 @@ def _export(args: argparse.Namespace) -> dict[str, Any]:
         }
         if destination == config_path or destination in archive_artifacts:
             raise ValueError("export output must not overwrite the config or archive")
-        destination.parent.mkdir(parents=True, exist_ok=True)
         count = _atomic_write_export(
             destination,
             runner.archive.iter_serializable(include_bodies=args.include_bodies),
@@ -431,51 +634,118 @@ def _migrate(args: argparse.Namespace) -> dict[str, Any]:
         return asdict(report)
 
 
+def _install(args: argparse.Namespace) -> dict[str, Any]:
+    hook_args = [
+        f"--{name.replace('_', '-')}={getattr(args, name)}"
+        for name in getattr(args, "hook_settings", ())
+        if hasattr(args, name)
+    ]
+    after_dashes = list(getattr(args, "hook_args", None) or [])
+    hook_args += after_dashes[1:] if after_dashes[:1] == ["--"] else after_dashes
+    return apply_hook(
+        args.host,
+        scope=args.scope,
+        project_dir=args.project_dir,
+        hook_args=hook_args,
+        remove=args.remove,
+        dry_run=args.dry_run,
+        host_executable=getattr(args, "host_executable", None),
+        codex_output_limit=getattr(args, "codex_output_limit", None),
+    )
+
+
 def _plugin(args: argparse.Namespace) -> dict[str, Any]:
     path = write_plugin(
         args.output,
         python_executable=args.python,
-        result_max_chars=args.result_max_chars,
+        inline_max_chars=args.inline_max_chars,
         max_archive_bytes=args.max_archive_bytes,
+        hook_timeout_seconds=args.hook_timeout,
         overwrite=args.force,
     )
     return {"host": args.host, "output": str(path)}
 
 
+def _arc_command(config: Path, *words: str, shell: Shell = "posix") -> str:
+    """Render an ``onecomp-arc`` command for this installation and configuration."""
+    argv = entry_point_argv("onecomp-arc", "onecomp.compaction.cli")
+    config_path = portable_path(config.expanduser().resolve())
+    return render_command([*argv, f"--config={config_path}", *words], shell)
+
+
 def _load_config(path: Path) -> CompactionConfig:
     config_path = path.expanduser().resolve()
     if not config_path.is_file():
-        raise ValueError(
-            f"configuration does not exist: {config_path}; run "
-            f"`onecomp-arc --config {shlex.quote(str(config_path))} init` first"
-        )
+        init = _arc_command(config_path, "init")
+        raise ValueError(f"configuration does not exist: {config_path}; run `{init}` first")
     value = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("compaction config must be a JSON object")
     if value.get("profile") != "formal-v1":
         raise ValueError("operational CLI requires profile='formal-v1'")
-    archive_path = value.get("archive_path")
-    if isinstance(archive_path, str) and not Path(archive_path).is_absolute():
-        value["archive_path"] = config_path.parent / archive_path
+    for name in ("archive_path", "summary_key_path"):
+        relative = value.get(name)
+        if isinstance(relative, str) and not Path(relative).is_absolute():
+            value[name] = config_path.parent / relative
     return CompactionConfig(**value)
 
 
-def _parse_range(value: str) -> tuple[int, int]:
+def _is_private(path: Path) -> Optional[bool]:
+    """Owner-only mode on POSIX; ``None`` where mode bits are not meaningful."""
+    if os.name != "posix":
+        return None
     try:
-        start_text, end_text = value.split(":", 1)
-        start, end = int(start_text), int(end_text)
-    except (AttributeError, ValueError) as exc:
-        raise ValueError("range must be START:END") from exc
-    if start < 0 or end < start:
-        raise ValueError("range must satisfy 0 <= START <= END")
-    return start, end
-
-
-def _permission_bits(path: Path) -> Optional[int]:
-    try:
-        return path.expanduser().stat().st_mode & 0o777
+        return path.expanduser().stat().st_mode & 0o777 == 0o600
     except OSError:
         return None
+
+
+def _resolve_program(command: list[str]) -> list[str] | str:
+    """Resolve a bare program name the way a shell would.
+
+    On Windows ``CreateProcess`` finds only ``.exe`` files, so ``npm``, ``npx``
+    and other ``.cmd``/``.bat`` shims would otherwise fail to start. A batch
+    file runs in ``cmd.exe``, which reads its command line as shell syntax,
+    so it gets the command line of :func:`_batch_command_line`.
+    """
+    if os.name != "nt":
+        return command
+    program = command[0] if os.path.dirname(command[0]) else shutil.which(command[0])
+    if not program:
+        return command
+    if Path(program).suffix.lower() in (".bat", ".cmd"):
+        return _batch_command_line([program, *command[1:]])
+    return [program, *command[1:]]
+
+
+# Characters cmd.exe expands or re-reads even inside double quotes, here or
+# when the batch file passes its arguments on.
+_BATCH_UNSAFE = {'"': "a double quote", "%": "a percent sign", "!": "an exclamation mark"}
+
+
+def _batch_command_line(command: list[str]) -> str:
+    """Quote ``command`` so ``cmd.exe`` passes each argument on literally.
+
+    Every word is double-quoted, which keeps ``& | < > ^ ( )`` and spaces
+    literal, and a trailing backslash is doubled so the quote still ends the
+    word for the program the batch file runs. ``"``, ``%``, ``!`` and line
+    breaks cannot be passed safely, so such an argument is refused instead of
+    being run as something else.
+    """
+    words = []
+    for word in command:
+        unsafe = next((name for char, name in _BATCH_UNSAFE.items() if char in word), None)
+        if unsafe is None and ("\n" in word or "\r" in word or "\0" in word):
+            unsafe = "a line break"
+        if unsafe is not None:
+            raise ValueError(
+                f"{Path(command[0]).name} is a batch file, and cmd.exe would reinterpret "
+                f"{unsafe} in {word!r}; run the program it starts directly"
+            )
+        trailing = len(word) - len(word.rstrip("\\"))
+        words.append('"' + word + "\\" * trailing + '"')
+    shell = os.environ.get("COMSPEC") or "cmd.exe"
+    return f'"{shell}" /d /v:off /s /c "{" ".join(words)}"'
 
 
 def _chmod(path: Path, mode: int) -> None:
@@ -483,41 +753,6 @@ def _chmod(path: Path, mode: int) -> None:
         os.chmod(path, mode)
     except OSError:
         pass
-
-
-def _atomic_write_text(destination: Path, payload: str, *, overwrite: bool) -> None:
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-    )
-    temporary = Path(temporary_name)
-    try:
-        os.chmod(temporary, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = -1
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if overwrite:
-            os.replace(temporary, destination)
-        else:
-            try:
-                os.link(temporary, destination)
-            except FileExistsError as exc:
-                raise ValueError(f"configuration already exists: {destination}") from exc
-            temporary.unlink()
-        try:
-            directory_descriptor = os.open(destination.parent, os.O_RDONLY)
-        except OSError:
-            directory_descriptor = -1
-        if directory_descriptor >= 0:
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
 
 
 def _atomic_write_export(
@@ -528,52 +763,28 @@ def _atomic_write_export(
     overwrite: bool = False,
 ) -> int:
     """Stream a private JSON export and atomically publish it."""
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-    )
-    temporary = Path(temporary_name)
-    count = 0
+
+    def write(stream: TextIO) -> int:
+        count = 0
+        stream.write("{\n")
+        stream.write(
+            f'  "bodies_included": {str(include_bodies).lower()},\n' '  "observations": [\n'
+        )
+        for row in rows:
+            if count:
+                stream.write(",\n")
+            rendered = json.dumps(row, ensure_ascii=False, indent=2, sort_keys=True)
+            stream.write("\n".join("    " + line for line in rendered.splitlines()))
+            count += 1
+        stream.write('\n  ],\n  "schema": "onecomp-compaction-export-v1"\n}\n')
+        return count
+
     try:
-        os.chmod(temporary, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = -1
-            stream.write("{\n")
-            stream.write(
-                f'  "bodies_included": {str(include_bodies).lower()},\n' '  "observations": [\n'
-            )
-            for row in rows:
-                if count:
-                    stream.write(",\n")
-                rendered = json.dumps(row, ensure_ascii=False, indent=2, sort_keys=True)
-                stream.write("\n".join("    " + line for line in rendered.splitlines()))
-                count += 1
-            stream.write('\n  ],\n  "schema": "onecomp-compaction-export-v1"\n}\n')
-            stream.flush()
-            os.fsync(stream.fileno())
-        if overwrite:
-            os.replace(temporary, destination)
-        else:
-            try:
-                os.link(temporary, destination)
-            except FileExistsError as exc:
-                raise ValueError(
-                    f"export output already exists: {destination}; use --force to replace it"
-                ) from exc
-            temporary.unlink()
-        try:
-            directory_descriptor = os.open(destination.parent, os.O_RDONLY)
-        except OSError:
-            directory_descriptor = -1
-        if directory_descriptor >= 0:
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
-    return count
+        return write_text_atomically(destination, write, overwrite=overwrite, private=True)
+    except FileExistsError as exc:
+        raise ValueError(
+            f"export output already exists: {destination}; use --force to replace it"
+        ) from exc
 
 
 def _normalize_config_option(arguments: list[str]) -> list[str]:
@@ -616,7 +827,7 @@ def _copy_raw(source: Any) -> None:
 
 
 def _capture_command(
-    command: list[str],
+    command: list[str] | str,
     capture: Any,
     *,
     timeout: Optional[float],
@@ -688,7 +899,7 @@ def _capture_command(
                 _write_raw(block)
                 continue
             capture.write(block)
-            if captured_bytes > max_output_bytes:
+            if max_output_bytes and captured_bytes > max_output_bytes:
                 print(
                     "onecomp-arc: output exceeded --max-output-bytes; preserving full output",
                     file=sys.stderr,
@@ -713,7 +924,16 @@ def _terminate_command(process: subprocess.Popen, *, graceful: bool) -> None:
     """Terminate the isolated command process group without touching the host."""
     if os.name != "posix":
         if process.poll() is None:
-            process.terminate() if graceful else process.kill()
+            # Kill the whole tree: a grandchild that inherited the output pipe
+            # would otherwise keep the capture open after the child is gone.
+            subprocess.run(  # noqa: S603, S607
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if process.poll() is None:
+                process.kill()
         return
     try:
         os.killpg(process.pid, signal.SIGTERM if graceful else signal.SIGKILL)

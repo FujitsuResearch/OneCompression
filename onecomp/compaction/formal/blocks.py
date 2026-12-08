@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 
 from .errors import ArchiveIntegrityError
 
@@ -162,6 +162,20 @@ class SQLiteBodyBlockIndex:
         end: int,
     ) -> Optional[str]:
         """Read and verify overlapping blocks, or return None for a legacy row."""
+        texts = self.read_ranges(obs_id, metadata, ((start, end),))
+        return None if texts is None else texts[0]
+
+    def read_ranges(
+        self,
+        obs_id: str,
+        metadata: sqlite3.Row,
+        ranges: Sequence[tuple[int, int]],
+    ) -> Optional[tuple[str, ...]]:
+        """Read non-empty ranges of one body through one verified blob handle.
+
+        Each range reads only the blocks it overlaps, and a block that two
+        ranges share is verified once. Returns None for a legacy row.
+        """
         sequence = int(metadata["sequence"])
         checksum = str(metadata["content_sha256"])
         try:
@@ -181,16 +195,19 @@ class SQLiteBodyBlockIndex:
             or int(meta["block_count"]) != expected_blocks
         ):
             raise ArchiveIntegrityError(f"body block index is stale for §{obs_id}")
-        first_index = start // BODY_BLOCK_CHARS
-        last_index = (end - 1) // BODY_BLOCK_CHARS
-        rows = self._connection.execute(
-            "SELECT block_index, char_start, char_end, byte_start, byte_end, "
-            "content_sha256 FROM observation_body_blocks "
-            "WHERE sequence = ? AND block_index BETWEEN ? AND ? "
-            "ORDER BY block_index",
-            (sequence, first_index, last_index),
-        ).fetchall()
-        self._validate_rows(obs_id, metadata, rows, first_index, last_index, start, end)
+        planned: list[tuple[int, int, list[sqlite3.Row]]] = []
+        for start, end in ranges:
+            first_index = start // BODY_BLOCK_CHARS
+            last_index = (end - 1) // BODY_BLOCK_CHARS
+            rows = self._connection.execute(
+                "SELECT block_index, char_start, char_end, byte_start, byte_end, "
+                "content_sha256 FROM observation_body_blocks "
+                "WHERE sequence = ? AND block_index BETWEEN ? AND ? "
+                "ORDER BY block_index",
+                (sequence, first_index, last_index),
+            ).fetchall()
+            self._validate_rows(obs_id, metadata, rows, first_index, last_index, start, end)
+            planned.append((start, end, rows))
         try:
             blob = self._connection.blobopen(
                 "observations",
@@ -200,17 +217,22 @@ class SQLiteBodyBlockIndex:
             )
         except (AttributeError, sqlite3.OperationalError):
             return None
-        parts: list[str] = []
+        texts: list[str] = []
+        verified: dict[int, str] = {}
         try:
             if len(blob) != int(metadata["byte_count"]):
                 raise ArchiveIntegrityError(f"body byte count changed for §{obs_id}")
-            for row in rows:
-                parts.append(self._read_block(blob, obs_id, row))
+            for start, end, rows in planned:
+                for row in rows:
+                    index = int(row["block_index"])
+                    if index not in verified:
+                        verified[index] = self._read_block(blob, obs_id, row)
+                combined = "".join(verified[int(row["block_index"])] for row in rows)
+                first_start = int(rows[0]["char_start"])
+                texts.append(combined[start - first_start : end - first_start])
         finally:
             blob.close()
-        combined = "".join(parts)
-        first_start = int(rows[0]["char_start"])
-        return combined[start - first_start : end - first_start]
+        return tuple(texts)
 
     def clear_cache(self) -> None:
         """Discard process-local verified blocks after an external commit."""

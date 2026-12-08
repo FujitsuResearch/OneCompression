@@ -192,10 +192,65 @@ def test_wrong_or_missing_jsonrpc_version_is_invalid_request():
         [
             {"id": 1, "method": "ping"},
             {"jsonrpc": "1.0", "id": 2, "method": "ping"},
+            {"jsonrpc": "1.0", "id": {"not": "an id"}, "method": "ping"},
         ]
     )
-    assert [r["error"]["code"] for r in responses] == [-32600, -32600]
-    assert all(r["id"] is None for r in responses)
+    assert [r["error"]["code"] for r in responses] == [-32600, -32600, -32600]
+    # A readable id is echoed so the client can match the error to its request.
+    assert [r["id"] for r in responses] == [1, 2, None]
+
+
+def _initialized(version):
+    return {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {"protocolVersion": version},
+    }
+
+
+def test_a_batch_is_served_in_order_when_2025_03_26_is_negotiated():
+    batch = [
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        1,
+        {"jsonrpc": "2.0", "id": 2, "method": "no/such/method"},
+    ]
+    _, responses = _roundtrip([_initialized("2025-03-26"), batch])
+    assert responses == [
+        {"jsonrpc": "2.0", "id": 1, "result": {}},
+        {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {"code": -32601, "message": "Method not found: no/such/method"},
+        },
+    ]
+
+
+def test_an_empty_or_notification_only_batch_gets_one_error_or_nothing():
+    responses = _roundtrip(
+        [
+            _initialized("2025-03-26"),
+            [],
+            [{"jsonrpc": "2.0", "method": "notifications/initialized"}],
+            {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+        ]
+    )
+    assert [response["id"] for response in responses] == [0, None, 3]
+    assert responses[1]["error"]["code"] == -32600
+
+
+def test_a_batch_is_an_invalid_request_in_revisions_without_batches():
+    for version in ("2025-11-25", "2025-06-18", "2024-11-05"):
+        _, response = _roundtrip(
+            [_initialized(version), [{"jsonrpc": "2.0", "id": 1, "method": "ping"}]]
+        )
+        assert response == {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid request"},
+        }
 
 
 def test_non_object_params_return_invalid_params():
@@ -340,3 +395,105 @@ class TestNotificationWithId:
         assert len(responses) == 1
         assert responses[0]["id"] == 7
         assert responses[0]["error"]["code"] == -32601
+
+
+def test_tools_with_output_schema_return_structured_content_and_reject_nan():
+    tools = [
+        ToolDefinition(
+            name="typed",
+            description="stub with an output schema",
+            input_schema={"type": "object", "properties": {"value": {"type": "number"}}},
+            output_schema={"type": "object"},
+            handler=lambda value: {"value": value},
+        )
+    ]
+    calls = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "typed", "arguments": {"value": 2}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "typed", "arguments": {"value": float("nan")}},
+        },
+    ]
+    writer = io.StringIO()
+    MCPServer(
+        io.StringIO("".join(json.dumps(m) + "\n" for m in calls)), writer, tools=tools
+    ).serve_forever()
+    ok, nan = [json.loads(line)["result"] for line in writer.getvalue().splitlines()]
+    assert ok["structuredContent"] == {"value": 2} and ok["isError"] is False
+    assert nan["isError"] is True and "structuredContent" not in nan
+
+
+def _serve_bytes(raw: bytes, tools=()) -> list:
+    """Drive the server through byte streams, as ``sys.stdin``/``sys.stdout`` are."""
+    reader = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")
+    output = io.BytesIO()
+    writer = io.TextIOWrapper(output, encoding="utf-8", write_through=True)
+    MCPServer(reader, writer, tools=list(tools)).serve_forever()
+    return [json.loads(line) for line in output.getvalue().decode("utf-8").splitlines()]
+
+
+def test_a_line_that_is_not_utf8_is_a_parse_error_and_serving_continues():
+    raw = b'{"jsonrpc": "2.0", "id": 1, "method": "\xff"}\n'
+    raw += b'{"jsonrpc": "2.0", "id": 2, "method": "ping"}\n'
+    first, second = _serve_bytes(raw)
+    assert first["error"]["code"] == -32700 and first["id"] is None
+    assert second == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+
+def test_a_lone_surrogate_in_a_result_is_written_escaped():
+    echo = ToolDefinition(
+        name="echo",
+        description="stub",
+        input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+        output_schema={"type": "object"},
+        handler=lambda text: {"text": text},
+    )
+    calls = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"text": "bad\ud800"}},
+        },
+        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+    ]
+    raw = "".join(json.dumps(call) + "\n" for call in calls).encode("ascii")
+    echoed, pong = _serve_bytes(raw, [echo])
+    assert echoed["result"]["structuredContent"] == {"text": "bad\ud800"}
+    assert pong["result"] == {}
+
+
+def test_ids_that_are_not_strings_or_numbers_are_invalid_requests():
+    bad_ids = [{"a": 1}, [1], True, False, float("nan")]
+    responses = _roundtrip([{"jsonrpc": "2.0", "id": bad, "method": "ping"} for bad in bad_ids])
+    assert [r["error"]["code"] for r in responses] == [-32600] * len(bad_ids)
+    assert all(r["id"] is None for r in responses)
+
+
+def test_a_tool_name_that_is_not_a_string_is_invalid_params():
+    names = [["a"], None, 3, ""]
+    responses = _roundtrip(
+        [
+            {"jsonrpc": "2.0", "id": index, "method": "tools/call", "params": {"name": name}}
+            for index, name in enumerate(names)
+        ]
+    )
+    assert [r["error"]["code"] for r in responses] == [-32602] * len(names)
+
+
+def test_malformed_notifications_get_no_reply():
+    responses = _roundtrip(
+        [
+            {"jsonrpc": "1.0", "method": "ping"},
+            {"method": "ping"},
+            {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": ["a"]}},
+        ]
+    )
+    assert responses == []

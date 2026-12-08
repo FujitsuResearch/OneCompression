@@ -10,6 +10,9 @@ from pathlib import Path
 
 import pytest
 
+from onecomp.compaction.recovery import GREP_EXAMPLE
+from tests.onecomp.fixtures.file_modes import POSIX_MODES, requires_posix_modes
+
 
 def _run(config: Path, *arguments: str, input_text: str | None = None):
     return subprocess.run(
@@ -22,6 +25,7 @@ def _run(config: Path, *arguments: str, input_text: str | None = None):
             *arguments,
         ],
         text=True,
+        encoding="utf-8",
         input=input_text,
         capture_output=True,
         check=False,
@@ -32,7 +36,7 @@ def test_init_record_catalog_recall_export_and_doctor(tmp_path):
     config = tmp_path / "arc" / "config.json"
     initialized = _run(config, "init", "--max-recall-units", "64")
     assert initialized.returncode == 0, initialized.stderr
-    assert config.stat().st_mode & 0o777 == 0o600
+    assert not POSIX_MODES or config.stat().st_mode & 0o777 == 0o600
 
     recorded = _run(
         config,
@@ -67,7 +71,7 @@ def test_init_record_catalog_recall_export_and_doctor(tmp_path):
     export_path = tmp_path / "private-export.json"
     written = _run(config, "export", "--output", str(export_path))
     assert written.returncode == 0, written.stderr
-    assert export_path.stat().st_mode & 0o777 == 0o600
+    assert not POSIX_MODES or export_path.stat().st_mode & 0o777 == 0o600
     assert not list(tmp_path.glob(".private-export.json.*.tmp"))
     bodies_path = tmp_path / "private-bodies.json"
     bodies = _run(
@@ -114,7 +118,7 @@ def test_export_refuses_existing_output_unless_forced(tmp_path):
     assert (
         json.loads(output.read_text(encoding="utf-8"))["schema"] == "onecomp-compaction-export-v1"
     )
-    assert output.stat().st_mode & 0o777 == 0o600
+    assert not POSIX_MODES or output.stat().st_mode & 0o777 == 0o600
     assert not list(tmp_path.glob(".existing-export.json.*.tmp"))
 
 
@@ -217,10 +221,32 @@ def test_init_refuses_overwrite_and_plugin_generation(tmp_path):
 
     guide = _run(config, "guide", "--host", "codex")
     assert guide.returncode == 0
-    assert "can replace completed output" in guide.stdout
-    assert "onecomp-arc --config" in guide.stdout
+    assert "archives long shell results verbatim" in guide.stdout
+    assert "[onecomp ARC] Output archived exactly" in guide.stdout
+    assert "--config=" in guide.stdout and " run -- COMMAND" in guide.stdout
+    assert GREP_EXAMPLE in guide.stdout
+    assert "do not add `&` or quotes" in guide.stdout
 
 
+def test_plugin_keeps_the_old_threshold_name_and_refuses_an_endless_timeout(tmp_path, capsys):
+    from onecomp.compaction.cli import main
+
+    with pytest.raises(SystemExit):
+        main(["plugin", "--help"])
+    assert "--result-max-chars" not in capsys.readouterr().out
+    plugin = tmp_path / "plugin.ts"
+    main(["plugin", "--host", "opencode", "--output", str(plugin), "--result-max-chars", "321"])
+    assert "inlineMaxChars = 321" in plugin.read_text(encoding="utf-8")
+    capsys.readouterr()
+    endless = ["--output", str(tmp_path / "endless.ts"), "--hook-timeout", "inf"]
+    with pytest.raises(SystemExit) as exited:
+        main(["plugin", "--host", "opencode", *endless])
+    assert exited.value.code == 2
+    assert "finite" in capsys.readouterr().err
+    assert not (tmp_path / "endless.ts").exists()
+
+
+@requires_posix_modes
 def test_init_does_not_change_existing_parent_permissions(tmp_path):
     shared = tmp_path / "shared"
     shared.mkdir()
@@ -238,10 +264,8 @@ def test_run_passes_short_output_and_archives_verbose_output(tmp_path):
         _run(
             config,
             "init",
-            "--result-max-chars",
-            "32",
-            "--max-recall-units",
-            "10000",
+            "--inline-max-chars",
+            "1000",
         ).returncode
         == 0
     )
@@ -262,14 +286,27 @@ def test_run_passes_short_output_and_archives_verbose_output(tmp_path):
         "print('NEEDLE-' + 'x' * 5000)",
     )
     assert verbose.returncode == 0, verbose.stderr
-    assert "<observation_ref" in verbose.stdout
+    assert verbose.stdout.startswith("[onecomp ARC] Output archived exactly")
+    assert "exit 0" in verbose.stdout.splitlines()[0]
     assert "NEEDLE" in verbose.stdout
     assert len(verbose.stdout) < 2000
-    match = re.search(r'id="§([0-9a-f]+)"', verbose.stdout)
+    match = re.search(r" recall ([0-9a-f]+) --range=", verbose.stdout)
     assert match is not None
     obs_id = match.group(1)
-    recalled = _run(config, "recall", obs_id, "--kind", "full")
-    assert recalled.stdout == "NEEDLE-" + "x" * 5000 + "\n"
+    # Whole-output recall is paged at the inline size; following the notes
+    # rebuilds the output exactly.
+    pieces, extra = [], ["--kind", "full"]
+    while True:
+        recalled = _run(config, "recall", obs_id, *extra)
+        assert recalled.returncode == 0, recalled.stderr
+        assert len(recalled.stdout) + len(recalled.stderr) <= 1000
+        pieces.append(recalled.stdout)
+        if not recalled.stderr:
+            break
+        extra = [recalled.stderr.split()[-1]]
+    assert "".join(pieces).replace("\r\n", "\n") == "NEEDLE-" + "x" * 5000 + "\n"
+    meta = _run(config, "recall", obs_id)
+    assert json.loads(meta.stdout)["kind"] == "meta"
 
 
 def test_run_preserves_failure_status_and_fails_open_on_archive_quota(tmp_path):
@@ -278,25 +315,73 @@ def test_run_preserves_failure_status_and_fails_open_on_archive_quota(tmp_path):
         _run(
             config,
             "init",
-            "--result-max-chars",
+            "--inline-max-chars",
             "8",
+            "--citation-head-chars",
+            "10",
+            "--citation-tail-chars",
+            "10",
             "--max-archive-bytes",
             "16",
         ).returncode
         == 0
     )
-    command = "import sys; print('FAIL-' + 'z' * 100); raise SystemExit(7)"
+    # Long enough that its citation would be shorter, so archiving is tried.
+    command = "import sys; print('FAIL-' + 'z' * 5000); raise SystemExit(7)"
     result = _run(config, "run", "--", sys.executable, "-c", command)
 
     assert result.returncode == 7
-    assert result.stdout == "FAIL-" + "z" * 100 + "\n"
+    assert result.stdout == "FAIL-" + "z" * 5000 + "\n"
     assert "archival failed, preserving full output" in result.stderr
     assert json.loads(_run(config, "status").stdout)["archive"]["observations"] == 0
 
 
+def test_run_passes_through_an_output_its_citation_would_not_shorten(tmp_path):
+    config = tmp_path / "arc" / "config.json"
+    assert _run(config, "init").returncode == 0
+    command = "print('\\n'.join(f'row {n}' for n in range(60)))"
+    result = _run(config, "run", "--threshold", "100", "--", sys.executable, "-c", command)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "".join(f"row {n}\n" for n in range(60))
+    assert json.loads(_run(config, "status").stdout)["archive"]["observations"] == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="batch files run through cmd.exe on Windows")
+def test_run_passes_batch_file_arguments_literally_and_refuses_unsafe_ones(tmp_path):
+    config = tmp_path / "arc" / "config.json"
+    assert _run(config, "init").returncode == 0
+    script = tmp_path / "argv.py"
+    script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    shim = tmp_path / "shim dir" / "echo-args.cmd"
+    shim.parent.mkdir()
+    shim.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    words = ["parse|render", "a & b", "x^y", "(z)", "<in>", "trail\\", ""]
+
+    result = _run(config, "run", "--", str(shim), *words)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == words
+
+    refused = _run(config, "run", "--", str(shim), "%PATH%")
+    assert refused.returncode != 0
+    assert "batch file" in refused.stderr and "percent sign" in refused.stderr
+
+
 def test_run_tee_streams_progress_to_stderr_but_keeps_citation_on_stdout(tmp_path):
     config = tmp_path / "arc" / "config.json"
-    assert _run(config, "init", "--result-max-chars", "8").returncode == 0
+    assert (
+        _run(
+            config,
+            "init",
+            "--inline-max-chars",
+            "8",
+            "--citation-head-chars",
+            "10",
+            "--citation-tail-chars",
+            "10",
+        ).returncode
+        == 0
+    )
 
     result = _run(
         config,
@@ -305,12 +390,32 @@ def test_run_tee_streams_progress_to_stderr_but_keeps_citation_on_stdout(tmp_pat
         "--",
         sys.executable,
         "-c",
-        "print('LIVE-' + 'x' * 200)",
+        "print('LIVE-' + 'x' * 5000)",
     )
 
     assert result.returncode == 0
     assert "LIVE-" in result.stderr
-    assert "<observation_ref" in result.stdout
+    assert result.stdout.startswith("[onecomp ARC] Output archived exactly")
+
+
+def test_an_unreadable_archive_is_a_clean_error(tmp_path):
+    config = tmp_path / "arc" / "config.json"
+    assert _run(config, "init").returncode == 0
+    (config.parent / "archive.sqlite3").write_text("not a database\n" * 100, encoding="utf-8")
+
+    status = _run(config, "status")
+    assert status.returncode == 2
+    assert status.stderr.startswith("onecomp-arc: DatabaseError:")
+
+
+def test_init_keeps_the_summary_at_one_page_unless_bounded_otherwise(tmp_path):
+    page = tmp_path / "page" / "config.json"
+    assert _run(page, "init").returncode == 0
+    assert json.loads(page.read_text(encoding="utf-8"))["summary_max_chars"] is None
+
+    unbounded = tmp_path / "unbounded" / "config.json"
+    assert _run(unbounded, "init", "--summary-max-chars", "0").returncode == 0
+    assert json.loads(unbounded.read_text(encoding="utf-8"))["summary_max_chars"] == 0
 
 
 def test_run_output_ceiling_streams_exact_fail_open_bytes(tmp_path):
@@ -393,6 +498,7 @@ def test_config_option_is_accepted_after_subcommand_but_not_stolen_from_child(tm
             str(config),
         ],
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
     )

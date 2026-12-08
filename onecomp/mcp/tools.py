@@ -558,6 +558,8 @@ def build_tools(
     *,
     require_session_token: bool = True,
     compaction_profile: str = "formal-v1",
+    compaction_tenant: Optional[str] = None,
+    compaction_summary_key_path: Optional[str] = None,
 ) -> List[ToolDefinition]:
     """Return the :class:`ToolDefinition` list served by the MCP server."""
     return [
@@ -723,5 +725,7 @@ def build_tools(
         *build_compaction_tools(
             require_session_token=require_session_token,
             profile=compaction_profile,
+            tenant=compaction_tenant,
+            summary_key_path=compaction_summary_key_path,
         ),
     ]

@@ -147,11 +147,16 @@ def _title(figure, report: Mapping[str, Any]) -> None:
         color=_TEXT,
     )
     config = report.get("config", {})
+    summary_limit = config.get("summary_max_chars")
+    summary = (
+        "summary unbounded"
+        if summary_limit == 0
+        else f"summary ≤ {_format_limit(summary_limit)} chars"
+    )
     figure.text(
         0.025,
         0.925,
-        f"FORMAL RUN  /  {report.get('profile', 'unknown')}  /  "
-        f"summary ≤ {_format_limit(config.get('summary_max_chars'))} chars  /  "
+        f"FORMAL RUN  /  {report.get('profile', 'unknown')}  /  {summary}  /  "
         f"recall ≤ {_format_limit(config.get('max_recall_units'))} units",
         ha="left",
         va="top",

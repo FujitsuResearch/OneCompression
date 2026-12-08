@@ -7,15 +7,22 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import secrets
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from logging import getLogger
 from typing import Dict, Generic, Iterator, Optional, TypeVar
 from uuid import uuid4
 
 ResourceT = TypeVar("ResourceT")
+
+#: Longest tenant name, so a binding stays a short, comparable label.
+MAX_TENANT_CHARS = 256
+
+logger = getLogger(__name__)
 
 
 @dataclass
@@ -40,45 +47,39 @@ class SessionHandle:
 
 
 class SessionRegistry(Generic[ResourceT]):
-    """Own resources with capacity, TTL, tenant, token, and close serialization."""
+    """Own resources with capacity, TTL, tenant, token, and close serialization.
 
-    def __init__(self, *, max_sessions: int = 256) -> None:
-        if (
-            not isinstance(max_sessions, int)
-            or isinstance(max_sessions, bool)
-            or max_sessions <= 0
-        ):
-            raise ValueError("max_sessions must be a positive integer")
-        self.max_sessions = max_sessions
+    A capacity or idle TTL of ``0`` means unlimited; the operator chooses any
+    finite value. An expired session is closed when its deadline passes, even
+    if no further request arrives, so the resources it holds (for example an
+    archive lease another process waits for) are released on time.
+    """
+
+    def __init__(self, *, max_sessions: int = 0) -> None:
+        self.max_sessions = _non_negative("max_sessions", max_sessions)
         self.resources: Dict[str, ResourceT] = {}
         self._metadata: Dict[str, _SessionMetadata] = {}
         self._lock = threading.RLock()
+        self._reaper: Optional[threading.Timer] = None
+        self._reaper_deadline = math.inf
 
     def create(
         self,
         resource: ResourceT,
         *,
         tenant_id: str = "default",
-        ttl_seconds: int = 3600,
+        ttl_seconds: int = 0,
         require_token: bool = True,
     ) -> SessionHandle:
-        _validate_tenant(tenant_id)
-        if (
-            not isinstance(ttl_seconds, int)
-            or isinstance(ttl_seconds, bool)
-            or not 1 <= ttl_seconds <= 7 * 24 * 3600
-        ):
-            raise ValueError("ttl_seconds must be an integer between 1 and 604800")
+        validate_tenant(tenant_id)
+        _non_negative("ttl_seconds", ttl_seconds)
         if not isinstance(require_token, bool):
             raise TypeError("require_token must be a boolean")
         raw_token = secrets.token_urlsafe(32)
         self.cleanup_expired()
         now = time.monotonic()
         with self._lock:
-            if len(self.resources) >= self.max_sessions:
-                raise ValueError(
-                    f"Session limit reached ({self.max_sessions}). Close an unused session."
-                )
+            self._require_capacity_locked()
             session_id = uuid4().hex[:12]
             while session_id in self.resources:
                 session_id = uuid4().hex[:12]
@@ -88,10 +89,11 @@ class SessionRegistry(Generic[ResourceT]):
                 token_hash=_hash_token(raw_token),
                 auth_required=require_token,
                 created_monotonic=now,
-                expires_monotonic=now + ttl_seconds,
+                expires_monotonic=_expiry(now, ttl_seconds),
                 ttl_seconds=ttl_seconds,
                 last_access_monotonic=now,
             )
+            self._schedule_reaper_locked()
         return SessionHandle(
             session_id=session_id,
             session_token=raw_token,
@@ -99,6 +101,22 @@ class SessionRegistry(Generic[ResourceT]):
             expires_in_seconds=ttl_seconds,
             auth_required=require_token,
         )
+
+    def check_capacity(self) -> None:
+        """Close expired sessions, then refuse if no new session fits.
+
+        A caller that builds a resource with side effects, such as an archive
+        file, checks first so that a refused start creates nothing.
+        """
+        self.cleanup_expired()
+        with self._lock:
+            self._require_capacity_locked()
+
+    def _require_capacity_locked(self) -> None:
+        if self.max_sessions and len(self.resources) >= self.max_sessions:
+            raise ValueError(
+                f"Session limit reached ({self.max_sessions}). Close an unused session."
+            )
 
     @contextmanager
     def lease(
@@ -144,7 +162,7 @@ class SessionRegistry(Generic[ResourceT]):
     ) -> ResourceT:
         """Remove a resource atomically and wait for an active lease."""
         _validate_session_id(session_id)
-        _validate_tenant(tenant_id)
+        validate_tenant(tenant_id)
         with self._lock:
             metadata = self._metadata.get(session_id)
             resource = self.resources.get(session_id)
@@ -162,6 +180,7 @@ class SessionRegistry(Generic[ResourceT]):
     def close_all(self) -> None:
         with self._lock:
             detached = self._detach_all_locked()
+            self._schedule_reaper_locked()
         self._close_detached(detached)
 
     def cleanup_expired(self) -> int:
@@ -169,6 +188,47 @@ class SessionRegistry(Generic[ResourceT]):
             detached = self._detach_expired_locked(time.monotonic())
         self._close_detached(detached)
         return len(detached)
+
+    def _schedule_reaper_locked(self) -> None:
+        """Arm one timer for the earliest idle deadline; refreshed leases only move it later."""
+        deadline = min(
+            (metadata.expires_monotonic for metadata in self._metadata.values()),
+            default=math.inf,
+        )
+        if (
+            self._reaper is not None
+            and self._reaper_deadline <= deadline
+            and not math.isinf(deadline)
+        ):
+            return
+        if self._reaper is not None:
+            self._reaper.cancel()
+            self._reaper = None
+        self._reaper_deadline = deadline
+        if math.isinf(deadline):
+            return
+        # A wait longer than the platform's maximum raises in the timer
+        # thread; an early wake finds nothing expired and arms the next timer.
+        interval = min(max(0.0, deadline - time.monotonic()), threading.TIMEOUT_MAX)
+        timer = threading.Timer(interval, self._reap)
+        timer.daemon = True
+        self._reaper = timer
+        timer.start()
+
+    def _reap(self) -> None:
+        with self._lock:
+            if self._reaper is not threading.current_thread():
+                return
+            self._reaper = None
+            self._reaper_deadline = math.inf
+        try:
+            self.cleanup_expired()
+        # A background timer is a process boundary: a resource that fails to
+        # close must not stop later sessions from being reaped.
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Closing an expired MCP session failed")
+        with self._lock:
+            self._schedule_reaper_locked()
 
     def _acquire(
         self,
@@ -178,7 +238,7 @@ class SessionRegistry(Generic[ResourceT]):
         tenant_id: str,
     ) -> tuple[_SessionMetadata, ResourceT]:
         _validate_session_id(session_id)
-        _validate_tenant(tenant_id)
+        validate_tenant(tenant_id)
         self.cleanup_expired()
         with self._lock:
             metadata = self._metadata.get(session_id)
@@ -195,7 +255,7 @@ class SessionRegistry(Generic[ResourceT]):
                 raise ValueError("Unknown session_id or invalid session credentials")
             now = time.monotonic()
             metadata.last_access_monotonic = now
-            metadata.expires_monotonic = now + metadata.ttl_seconds
+            metadata.expires_monotonic = _expiry(now, metadata.ttl_seconds)
             return metadata, resource
 
     @staticmethod
@@ -268,9 +328,10 @@ def _validate_session_id(value: object) -> None:
         raise ValueError("Unknown session_id or invalid session credentials")
 
 
-def _validate_tenant(value: object) -> None:
-    if not isinstance(value, str) or not value or len(value) > 256:
-        raise ValueError("tenant_id must be a non-empty string up to 256 characters")
+def validate_tenant(value: object, name: str = "tenant_id") -> None:
+    """Refuse ``value`` unless it is a tenant name a session can be bound to."""
+    if not isinstance(value, str) or not value or len(value) > MAX_TENANT_CHARS:
+        raise ValueError(f"{name} must be a non-empty string up to {MAX_TENANT_CHARS} characters")
 
 
 def _close_resource(resource: object) -> None:
@@ -279,4 +340,14 @@ def _close_resource(resource: object) -> None:
         close()
 
 
-__all__ = ["SessionHandle", "SessionRegistry"]
+__all__ = ["MAX_TENANT_CHARS", "SessionHandle", "SessionRegistry", "validate_tenant"]
+
+
+def _non_negative(name: str, value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer (0 = unlimited)")
+    return value
+
+
+def _expiry(now: float, ttl_seconds: int) -> float:
+    return now + ttl_seconds if ttl_seconds else math.inf

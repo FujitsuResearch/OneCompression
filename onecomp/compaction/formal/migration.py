@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Protocol
 
 from .archive import SQLiteObservationArchive
-from .errors import LegacyMigrationError
+from .errors import LegacyMigrationError, SourceOccurrenceConflict
+from .ids import MAX_HANDLE_HEX_CHARS, MIN_HANDLE_HEX_CHARS, is_observation_handle
 from .models import MigrationReport
 
 
@@ -36,6 +38,17 @@ def migrate_experimental_wal(
     deterministic source key makes interrupted imports safely resumable.
     ``migration_id`` supplies a stable source identity when a WAL may move or
     grow; otherwise a digest of its canonical path is used.
+
+    ``loaded`` counts the rows the archive holds after the run and
+    ``already_present`` those it held before, so a resumed import reports
+    what it added. A legacy id that already names an output with the same
+    command and content, imported from another WAL of the same session or
+    by an earlier run, stays as it is and is not counted in
+    ``aliases_registered``; one that names any other output is a conflict.
+    ``dry_run`` makes the import's own checks without writing, including
+    conflicts with what the archive already holds, so its report is the
+    report the import would return. A strict import that refuses a row
+    leaves the archive as it was.
     """
     if not isinstance(archive, SQLiteObservationArchive):
         raise TypeError("archive must be a SQLiteObservationArchive")
@@ -59,50 +72,19 @@ def migrate_experimental_wal(
     source_identity = (
         migration_id or hashlib.sha256(str(source_path).encode("utf-8")).hexdigest()[:32]
     )
+
     errors: list[str] = []
-    skipped = 0
-    if strict or dry_run:
-        valid_rows = 0
-        aliases: set[str] = set()
-        for line_number, row, error in _iter_legacy_rows(source_path):
-            if error is not None:
-                if strict:
-                    raise LegacyMigrationError(error)
-                errors.append(error)
-                skipped += 1
-                continue
-            assert row is not None
-            valid_rows += 1
-            if row.get("obs_id"):
-                aliases.add(str(row["obs_id"]).lower())
-        if dry_run:
-            return MigrationReport(
-                source=str(source_path),
-                destination=archive.path,
-                loaded=valid_rows,
-                skipped=skipped,
-                aliases_registered=len(aliases),
-                errors=tuple(errors),
-            )
-
-    if dry_run:  # pragma: no cover - handled by the scan above
-        return MigrationReport(
-            source=str(source_path),
-            destination=archive.path,
-            loaded=0,
-            skipped=skipped,
-            aliases_registered=0,
-            errors=tuple(errors),
-        )
-
-    loaded = 0
-    aliases_registered = 0
-    seen_aliases: set[str] = set()
+    skipped = loaded = already_present = aliases_registered = 0
+    # The command and content of each alias this run registered (or, dry,
+    # would register), which a dry run cannot read back from the archive.
+    registered: dict[str, tuple[str, str]] = {}
+    pending_bytes = 0
     imported_digest = hashlib.sha256()
     # One outer transaction keeps strict imports atomic and avoids one durable
     # SQLite commit per line. The source is streamed, so memory stays bounded by
-    # one legacy row plus one archived occurrence.
-    with archive.batch():
+    # one legacy row plus one archived occurrence. A dry run makes the same
+    # checks read-only, so it reports the rows and aliases the import would refuse.
+    with nullcontext() if dry_run else archive.batch():
         for line_number, row, parse_error in _iter_legacy_rows(
             source_path,
             digest=imported_digest,
@@ -114,39 +96,61 @@ def migrate_experimental_wal(
                 skipped += 1
                 continue
             assert row is not None
-            source_key = f"legacy-jsonl:{source_identity}:{line_number}"
+            occurrence = {
+                "source_key": f"legacy-jsonl:{source_identity}:{line_number}",
+                "returncode": row["returncode"],
+                "created_step": row["created_step"],
+                "extra": {
+                    **row["extra"],
+                    "migration": {
+                        "format": "experimental-jsonl-v1",
+                        "source_identity": source_identity,
+                        "line": line_number,
+                        "row_sha256": _row_sha256(row),
+                    },
+                },
+            }
+            legacy_id = row.get("obs_id")
+            alias = str(legacy_id).lower() if legacy_id else None
+            output = (
+                None
+                if alias is None
+                else (
+                    row["cmd_signature"],
+                    hashlib.sha256(row["full_content"].encode("utf-8")).hexdigest(),
+                )
+            )
             try:
-                registered_alias: Optional[str] = None
-                # A nested savepoint makes lenient recovery truly row-local:
-                # an alias conflict or late SQLite error cannot leave a body,
-                # sequence advance, or derived index from the rejected row.
-                with archive.batch():
-                    record = archive.append(
+                if dry_run:
+                    existing = archive.check_occurrence(
                         row["cmd_signature"],
                         row["full_content"],
-                        source_key=source_key,
-                        returncode=row["returncode"],
-                        created_step=row["created_step"],
-                        extra={
-                            **row["extra"],
-                            "migration": {
-                                "format": "experimental-jsonl-v1",
-                                "source_identity": source_identity,
-                                "line": line_number,
-                                "row_sha256": _row_sha256(row),
-                            },
-                        },
+                        pending_bytes=pending_bytes,
+                        **occurrence,
                     )
-                    legacy_id = row.get("obs_id")
-                    if legacy_id:
-                        alias = str(legacy_id).lower()
-                        if alias not in seen_aliases:
+                    new_alias = output is not None and _alias_is_new(
+                        archive, registered, alias, output
+                    )
+                else:
+                    # A nested savepoint makes lenient recovery truly row-local:
+                    # an alias conflict or late SQLite error cannot leave a body,
+                    # sequence advance, or derived index from the rejected row.
+                    with archive.batch():
+                        existing = archive.check_occurrence(
+                            row["cmd_signature"], row["full_content"], **occurrence
+                        )
+                        record = (
+                            existing
+                            if existing is not None
+                            else archive.append(
+                                row["cmd_signature"], row["full_content"], **occurrence
+                            )
+                        )
+                        new_alias = output is not None and _alias_is_new(
+                            archive, registered, alias, output
+                        )
+                        if new_alias:
                             archive.register_alias(alias, record.obs_id)
-                            registered_alias = alias
-                loaded += 1
-                if registered_alias is not None:
-                    seen_aliases.add(registered_alias)
-                    aliases_registered += 1
             # Lenient migration is an explicit file-boundary recovery mode: one
             # malformed or conflicting row must not prevent later independent rows.
             except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -155,6 +159,15 @@ def migrate_experimental_wal(
                     raise LegacyMigrationError(message) from exc
                 errors.append(message)
                 skipped += 1
+                continue
+            loaded += 1
+            if existing is not None:
+                already_present += 1
+            else:
+                pending_bytes += len(row["full_content"].encode("utf-8"))
+            if new_alias:
+                registered[alias] = output
+                aliases_registered += 1
         if imported_digest.hexdigest() != source_digest:
             raise LegacyMigrationError("experimental WAL changed while migration was running")
 
@@ -165,7 +178,32 @@ def migrate_experimental_wal(
         skipped=skipped,
         aliases_registered=aliases_registered,
         errors=tuple(errors),
+        already_present=already_present,
     )
+
+
+def _alias_is_new(
+    archive: SQLiteObservationArchive,
+    registered: Mapping[str, tuple[str, str]],
+    alias: str,
+    output: tuple[str, str],
+) -> bool:
+    """Whether ``alias`` names nothing yet, for a row with ``output``.
+
+    ``output`` is the row's command and content digest. An alias that
+    already names an output with both, from this run or an earlier one,
+    names the same output; one that names any other output is a conflict.
+    """
+    named = registered.get(alias)
+    if named is None:
+        target = archive.alias_target(alias)
+        if target is None:
+            return True
+        metadata = archive.get_metadata(target)
+        named = (metadata.cmd_signature, metadata.content_sha256)
+    if named != output:
+        raise SourceOccurrenceConflict("legacy alias maps to another observation")
+    return False
 
 
 def _file_sha256(path: Path) -> str:
@@ -226,12 +264,11 @@ def _validate_legacy_row(value: object) -> dict[str, Any]:
     except (TypeError, ValueError) as exc:
         raise ValueError("extra must be JSON-serializable") from exc
     legacy_id = value.get("obs_id")
-    if legacy_id is not None and (
-        not isinstance(legacy_id, str)
-        or not 4 <= len(legacy_id) <= 128
-        or any(character not in "0123456789abcdefABCDEF" for character in legacy_id)
-    ):
-        raise ValueError("obs_id must be 4-128 hexadecimal characters when present")
+    if legacy_id is not None and not is_observation_handle(legacy_id):
+        raise ValueError(
+            f"obs_id must be {MIN_HANDLE_HEX_CHARS}-{MAX_HANDLE_HEX_CHARS} "
+            "hexadecimal characters when present"
+        )
     return {
         "obs_id": legacy_id,
         "cmd_signature": command,

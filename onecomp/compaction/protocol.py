@@ -41,6 +41,11 @@ RECALL_META_RE = re.compile(r"^\s*_recall_meta\s+§([A-Za-z0-9]+)(?:\s+#[^\n]*)?
 # environment.
 RECALL_INTENT_RE = re.compile(r"^\s*_recall(?:_meta)?\b")
 
+#: Default regex extracting the action body from an assistant message.
+DEFAULT_ACTION_REGEX = r"```bash\s*\n(.*?)\n```"
+#: Default regex extracting the observation body from a user message.
+DEFAULT_OBSERVATION_REGEX = r"<output>\s*(.*?)\s*</output>"
+
 
 def parse_recall(cmd_body: str) -> Optional[str]:
     r"""Return the obs_id (lowercased) if ``cmd_body`` is a ``_recall``

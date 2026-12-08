@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from .errors import ArchiveCapacityExceeded
 
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
+_HANDLE_RE = re.compile(r"[0-9a-fA-F]+")
+# The widest namespace a configuration can declare.
+_MAX_OCCURRENCES = 1 << 63
+_MAX_FINGERPRINT_BITS = 256
 
 
 @dataclass(frozen=True)
@@ -25,16 +29,18 @@ class OccurrenceIdConfig:
         if (
             not isinstance(self.max_occurrences, int)
             or isinstance(self.max_occurrences, bool)
-            or not 1 <= self.max_occurrences <= (1 << 63)
+            or not 1 <= self.max_occurrences <= _MAX_OCCURRENCES
         ):
             raise ValueError("max_occurrences must be an integer in [1, 2**63]")
         if (
             not isinstance(self.fingerprint_bits, int)
             or isinstance(self.fingerprint_bits, bool)
             or self.fingerprint_bits % 8
-            or not 16 <= self.fingerprint_bits <= 256
+            or not 16 <= self.fingerprint_bits <= _MAX_FINGERPRINT_BITS
         ):
-            raise ValueError("fingerprint_bits must be a multiple of 8 between 16 and 256")
+            raise ValueError(
+                f"fingerprint_bits must be a multiple of 8 between 16 and {_MAX_FINGERPRINT_BITS}"
+            )
 
     @property
     def index_hex_chars(self) -> int:
@@ -61,6 +67,22 @@ class OccurrenceIdConfig:
             max_occurrences=int(value["max_occurrences"]),
             fingerprint_bits=int(value["fingerprint_bits"]),
         )
+
+
+#: Fewest and most hexadecimal characters of an observation handle. A handle
+#: is an occurrence id, at most as long as the widest namespace makes one, or
+#: a legacy alias: a SHA-1 prefix of at least 4 characters, so at most 40.
+MIN_HANDLE_HEX_CHARS = 4
+MAX_HANDLE_HEX_CHARS = OccurrenceIdConfig(_MAX_OCCURRENCES, _MAX_FINGERPRINT_BITS).id_hex_chars
+
+
+def is_observation_handle(value: object) -> bool:
+    """Whether ``value`` is shaped like an observation handle, in either case."""
+    return (
+        isinstance(value, str)
+        and MIN_HANDLE_HEX_CHARS <= len(value) <= MAX_HANDLE_HEX_CHARS
+        and _HANDLE_RE.fullmatch(value) is not None
+    )
 
 
 class OccurrenceIdFactory:

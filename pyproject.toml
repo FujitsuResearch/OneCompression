@@ -77,6 +77,10 @@ visualize = [
 openhands = [
     "openhands-sdk>=1.36,<2",
 ]
+# ARC in Claude Agent SDK applications (onecomp.compaction.adapters.claude_agent_sdk).
+claude-agent-sdk = [
+    "claude-agent-sdk>=0.2.190,<1",
+]
 hydra = [
     "hydra-core",
 ]

@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.onecomp.fixtures.file_modes import requires_posix_modes
+
 
 def test_compaction_only_mcp_runs_without_site_packages():
     request = {
@@ -24,6 +26,7 @@ def test_compaction_only_mcp_runs_without_site_packages():
         cwd=repository,
         input=json.dumps(request) + "\n",
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
         timeout=20,
@@ -41,6 +44,7 @@ def test_mcp_help_runs_without_site_packages():
         [sys.executable, "-S", "-m", "onecomp.mcp", "--help"],
         cwd=repository,
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
         timeout=20,
@@ -72,6 +76,7 @@ assert callable(build_tools)
         [sys.executable, "-c", script],
         cwd=repository,
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
         timeout=20,
@@ -79,6 +84,7 @@ assert callable(build_tools)
     assert result.returncode == 0, result.stderr
 
 
+@requires_posix_modes
 def test_compaction_only_mcp_creates_private_explicit_wal_root(tmp_path):
     repository = Path(__file__).resolve().parents[3]
     wal_root = tmp_path / "private-wal"
@@ -95,6 +101,7 @@ def test_compaction_only_mcp_creates_private_explicit_wal_root(tmp_path):
         cwd=repository,
         input="",
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
         timeout=20,
@@ -102,3 +109,40 @@ def test_compaction_only_mcp_creates_private_explicit_wal_root(tmp_path):
     assert result.returncode == 0, result.stderr
     assert wal_root.is_dir()
     assert wal_root.stat().st_mode & 0o077 == 0
+
+
+def test_compaction_only_mcp_makes_its_summary_key_file_once_and_refuses_a_bad_one(tmp_path):
+    repository = Path(__file__).resolve().parents[3]
+    key_path = tmp_path / "keys" / "summary.key"
+
+    def serve():
+        return subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-m",
+                "onecomp.mcp",
+                "--compaction-only",
+                "--summary-key-path",
+                str(key_path),
+            ],
+            cwd=repository,
+            input="",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+            timeout=20,
+        )
+
+    assert serve().returncode == 0
+    key = key_path.read_text(encoding="utf-8")
+    assert serve().returncode == 0
+    assert key_path.read_text(encoding="utf-8") == key
+    if sys.platform != "win32":
+        assert key_path.stat().st_mode & 0o777 == 0o600
+
+    key_path.write_text("not a key", encoding="utf-8")
+    result = serve()
+    assert result.returncode == 2
+    assert "--summary-key-path" in result.stderr and "hexadecimal" in result.stderr

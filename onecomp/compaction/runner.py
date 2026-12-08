@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .adapters.messages import protected_prefix_count, recent_turn_start, total_text_chars
-from .compactor import compact_messages_arc
-from .config import CompactionConfig
+from .compactor import RESULT_MAX_CHARS, plan_messages_arc
+from .config import CompactionConfig, load_summary_key
 from .engine import (
     ArcEngine,
     ArcEngineConfig,
@@ -35,8 +35,10 @@ from .formal import (
     looks_like_action_intent,
     parse_action,
 )
+from .formal.models import bounded_command
 from .formal.protocol import RecallMetadataAction
 from .protocol import normalise_cmd_signature
+from .recovery import RecallSyntax, serve_recall
 
 
 def _runner_operation(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -76,6 +78,8 @@ class CompactionRunner:
         self._step = 0
         self._actions_in_step = 0
         self._closed = False
+        self._compactions = 0
+        self._summary_key: Optional[bytes] = None
         self._events: deque[dict[str, Any]] = deque(
             maxlen=self.config.max_telemetry_events or None
         )
@@ -98,6 +102,7 @@ class CompactionRunner:
                 ),
                 verify_on_read=self.config.verify_archive_reads,
                 durability=self.config.durability,
+                body_search_index=self.config.body_search_index,
             )
             self.service = ArcCoreService(
                 self.archive,
@@ -110,11 +115,16 @@ class CompactionRunner:
                 ArcEngineConfig(
                     keep_recent=self.config.keep_recent,
                     thought_max_chars=self.config.thought_max_chars,
-                    result_max_chars=self.config.result_max_chars,
+                    # The compatibility profile keeps its fixed threshold.
+                    result_max_chars=(
+                        RESULT_MAX_CHARS
+                        if self.config.result_max_chars is None
+                        else self.config.result_max_chars
+                    ),
                     citation_head_chars=self.config.citation_head_chars,
                     citation_tail_chars=self.config.citation_tail_chars,
-                    summary_max_chars=self.config.summary_max_chars,
-                    recall_per_step=self.config.recalls_per_step,
+                    summary_max_chars=self.config.summary_limit,
+                    recall_per_step=self.config.recall_limit,
                     recall_budget_chars=self.config.max_recall_units,
                     recall_max_chars=self.config.max_recall_units,
                     action_regex=self.config.action_regex,
@@ -134,6 +144,11 @@ class CompactionRunner:
         return self._engine.step if self._engine is not None else self._step
 
     @property
+    def compactions(self) -> int:
+        """Count every compaction, whether or not telemetry still holds its event."""
+        return self._compactions
+
+    @property
     def events(self) -> tuple[dict[str, Any], ...]:
         """Return an immutable telemetry snapshot for analyzers."""
         with self._lock:
@@ -142,17 +157,14 @@ class CompactionRunner:
     @_runner_operation
     def begin_step(self) -> int:
         """Advance the model-response step and reset the action allowance."""
-        self._require_open()
-        with self._lock:
-            if self._engine is not None:
-                return self._engine.begin_step()
-            self._step += 1
-            self._actions_in_step = 0
-            return self._step
+        if self._engine is not None:
+            return self._engine.begin_step()
+        self._step += 1
+        self._actions_in_step = 0
+        return self._step
 
     @_runner_operation
     def system_prompt_snippet(self) -> str:
-        self._require_open()
         if self._engine is not None:
             return self._engine.system_prompt_snippet()
         return SYSTEM_PROMPT_FORMAL_RECALL
@@ -169,7 +181,6 @@ class CompactionRunner:
         tags: tuple[str, ...] | list[str] = (),
     ) -> Any:
         """Preserve a tool-result occurrence before replacing host-visible text."""
-        self._require_open()
         if self._engine is not None:
             record = self._engine.record_observation(
                 command=command,
@@ -180,7 +191,9 @@ class CompactionRunner:
         else:
             assert self.service is not None
             record = self.service.record(
-                normalise_cmd_signature(command, max_chars=None),
+                # Keep a long command (for example a heredoc) as a
+                # digest-tagged prefix instead of refusing the occurrence.
+                bounded_command(normalise_cmd_signature(command, max_chars=None)),
                 content,
                 source_key=source_key,
                 returncode=returncode,
@@ -215,7 +228,6 @@ class CompactionRunner:
     @_runner_operation
     def compact(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Compact old turns while preserving every tagged body in the archive."""
-        self._require_open()
         if not isinstance(messages, list):
             raise TypeError("messages must be a list")
         if self._engine is not None:
@@ -239,18 +251,19 @@ class CompactionRunner:
         max_chars: int,
     ) -> list[dict[str, Any]]:
         """Apply compaction and fail closed when protected content cannot fit."""
-        self._require_open()
         if not isinstance(max_chars, int) or isinstance(max_chars, bool) or max_chars <= 0:
             raise ValueError("max_chars must be a positive integer")
         if _message_chars(messages) <= max_chars:
             return messages
         if self._engine is not None:
-            return self._engine.enforce_char_budget(messages, max_chars)
+            engine = self._engine
+            return self._enforce_experimental(
+                lambda: engine.enforce_char_budget(messages, max_chars),
+                _message_chars,
+                max_chars,
+                "character",
+            )
         assert self.archive is not None
-
-        def compact_with_cap(cap: int) -> list[dict[str, Any]]:
-            return self._compact_formal(messages, summary_max_chars=cap)
-
         prefix_count = protected_prefix_count(messages)
         body = messages[prefix_count:]
         tail_start = recent_turn_start(body, self.config.keep_recent)
@@ -264,26 +277,39 @@ class CompactionRunner:
                 "protected and recent message content exceeds the character envelope: "
                 f"minimum={fixed_chars}, limit={max_chars}"
             )
+        compact_with_cap = self._formal_plan(messages)
         summary_cap = max(1, max_chars - fixed_chars)
-        if self.config.summary_max_chars:
-            summary_cap = min(summary_cap, self.config.summary_max_chars)
-        compacted: list[dict[str, Any]] = []
-        after_chars = _message_chars(messages)
+        if self.config.summary_limit:
+            summary_cap = min(summary_cap, self.config.summary_limit)
         # Mid-history developer/system updates retain their role outside the
-        # summary. Recompute the cap from the actual candidate so those fixed
-        # messages cannot make an otherwise feasible envelope fail.
-        for _attempt in range(4):
-            compacted = compact_with_cap(summary_cap)
-            after_chars = _message_chars(compacted)
-            if after_chars <= max_chars or summary_cap == 1:
-                break
-            overflow = after_chars - max_chars
-            summary_cap = max(1, summary_cap - overflow)
-        if after_chars > max_chars:
+        # summary, so the fitting cap is found from actual candidates. Their
+        # size never grows as the cap shrinks, but a cap above the summary's
+        # natural length changes nothing, so stepping down by the overflow
+        # alone may stall. The first overflow names a likely fit; the caps
+        # around it are bisected for the largest one that fits, so the summary
+        # keeps every entry the envelope has room for.
+        low, high, cap = 1, summary_cap, summary_cap
+        best: Optional[tuple[list[dict[str, Any]], int]] = None
+        after_chars = _message_chars(messages)
+        while low <= high:
+            candidate = compact_with_cap(cap)
+            after_chars = _message_chars(candidate)
+            if after_chars <= max_chars:
+                best = (candidate, after_chars)
+                low = cap + 1
+            else:
+                high = cap - 1
+            overflow_step = cap - (after_chars - max_chars)
+            if best is None and cap == summary_cap and low <= overflow_step <= high:
+                cap = overflow_step
+            else:
+                cap = (low + high) // 2
+        if best is None:
             raise BudgetExceeded(
                 "formal compaction could not satisfy the character envelope: "
                 f"after={after_chars}, limit={max_chars}"
             )
+        compacted, after_chars = best
         self._event(
             "compaction",
             before_messages=len(messages),
@@ -307,29 +333,12 @@ class CompactionRunner:
         OneComp-private fields removed. A binary search retains a detailed
         summary that satisfies the declared token envelope.
         """
-        self._require_open()
         if not isinstance(messages, list):
             raise TypeError("messages must be a list")
         if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
             raise ValueError("max_tokens must be a positive integer")
         if not callable(count_tokens):
             raise TypeError("count_tokens must be callable")
-        if self._engine is not None:
-            candidate = self._engine.enforce_token_budget(messages, max_tokens, count_tokens)
-            after_tokens = count_tokens(sanitize_messages(candidate))
-            if (
-                not isinstance(after_tokens, int)
-                or isinstance(after_tokens, bool)
-                or after_tokens < 0
-            ):
-                raise TypeError("count_tokens must return a non-negative integer")
-            if after_tokens > max_tokens:
-                raise BudgetExceeded(
-                    "experimental compaction could not satisfy the token envelope: "
-                    f"after={after_tokens}, limit={max_tokens}"
-                )
-            return candidate
-        assert self.archive is not None
 
         def measured(candidate: list[dict[str, Any]]) -> int:
             value = count_tokens(sanitize_messages(candidate))
@@ -337,13 +346,21 @@ class CompactionRunner:
                 raise TypeError("count_tokens must return a non-negative integer")
             return value
 
+        if self._engine is not None:
+            engine = self._engine
+            return self._enforce_experimental(
+                lambda: engine.enforce_token_budget(messages, max_tokens, count_tokens),
+                measured,
+                max_tokens,
+                "token",
+            )
+        assert self.archive is not None
+
         before_tokens = measured(messages)
         if before_tokens <= max_tokens:
             return messages
 
-        def compact_with_cap(cap: int) -> list[dict[str, Any]]:
-            return self._compact_formal(messages, summary_max_chars=cap)
-
+        compact_with_cap = self._formal_plan(messages)
         minimum = compact_with_cap(1)
         if minimum is messages:
             raise BudgetExceeded(
@@ -359,7 +376,7 @@ class CompactionRunner:
         best = minimum
         best_tokens = minimum_tokens
         low = 2
-        high = self.config.summary_max_chars or max(2, _message_chars(messages))
+        high = self.config.summary_limit or max(2, _message_chars(messages))
         while low <= high:
             middle = (low + high) // 2
             candidate = compact_with_cap(middle)
@@ -383,14 +400,54 @@ class CompactionRunner:
         )
         return best
 
+    def _enforce_experimental(
+        self,
+        enforce: Callable[[], list[dict[str, Any]]],
+        measure: Callable[[list[dict[str, Any]]], int],
+        limit: int,
+        unit: str,
+    ) -> list[dict[str, Any]]:
+        """Hold the best-effort experimental engine to this runner's fail-closed contract.
+
+        The result is measured the same way as the input. A refused or failed
+        result leaves the engine as it was: the caller keeps its own history,
+        including recalls the engine would have evicted.
+        """
+        assert self._engine is not None
+        checkpoint = self._engine.checkpoint()
+        try:
+            candidate = enforce()
+            after = measure(candidate)
+            if after > limit:
+                raise BudgetExceeded(
+                    f"experimental compaction could not satisfy the {unit} envelope: "
+                    f"after={after}, limit={limit}"
+                )
+        except BaseException:
+            self._engine.rollback(checkpoint)
+            raise
+        return candidate
+
     def _compact_formal(
         self,
         messages: list[dict[str, Any]],
         *,
         summary_max_chars: Optional[int] = None,
     ) -> list[dict[str, Any]]:
+        return self._formal_plan(messages)(
+            self.config.summary_limit if summary_max_chars is None else summary_max_chars
+        )
+
+    def _formal_plan(
+        self, messages: list[dict[str, Any]]
+    ) -> Callable[[int], list[dict[str, Any]]]:
+        """Cite each archived observation once; the result renders any summary cap."""
         assert self.archive is not None
-        return compact_messages_arc(
+        if self._summary_key is None and self.config.summary_key_path is not None:
+            # Loaded with the first summary: a runner that only records or
+            # recalls, perhaps in a read-only sandbox, never needs the key.
+            self._summary_key = load_summary_key(self.config.summary_key_path)
+        return plan_messages_arc(
             messages,
             obs_store=self.archive,
             keep_recent=self.config.keep_recent,
@@ -400,9 +457,7 @@ class CompactionRunner:
             result_max_chars=self.config.result_max_chars,
             citation_head_chars=self.config.citation_head_chars,
             citation_tail_chars=self.config.citation_tail_chars,
-            summary_max_chars=(
-                self.config.summary_max_chars if summary_max_chars is None else summary_max_chars
-            ),
+            summary_key=self._summary_key,
         )
 
     @_runner_operation
@@ -412,7 +467,6 @@ class CompactionRunner:
         messages: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[ActionResponse | RecallOutcome]:
         """Intercept a recall action before the host executes it as a tool."""
-        self._require_open()
         if messages is not None and not isinstance(messages, list):
             raise TypeError("messages must be a list or None")
         if self._engine is not None:
@@ -420,15 +474,12 @@ class CompactionRunner:
         assert self.service is not None
         if not looks_like_action_intent(action):
             return None
-        with self._lock:
-            if self._actions_in_step >= self.config.recalls_per_step:
-                raise InvalidAction("formal ARC action allowance exceeded for this model response")
-            # Charge every ARC-looking attempt before parsing or archive work.
-            # A malformed or unknown-id loop must not consume unbounded host
-            # resources within one model response.
-            self._actions_in_step += 1
-            parsed = parse_action(action)
-            response = self.service.execute(parsed, recall_step=self._step)
+        # Charge every ARC-looking attempt before parsing or archive work.
+        # A malformed or unknown-id loop must not consume unbounded host
+        # resources within one model response.
+        self._charge_action_locked()
+        parsed = parse_action(action)
+        response = self.service.execute(parsed, recall_step=self._step)
         if messages is not None:
             message = {
                 "role": "user",
@@ -453,6 +504,55 @@ class CompactionRunner:
             exact=response.exact,
         )
         return response
+
+    @_runner_operation
+    def serve_recall(
+        self,
+        obs_id: str,
+        *,
+        syntax: RecallSyntax,
+        grep: Optional[str] = None,
+        lines: Optional[tuple[int, Optional[int]]] = None,
+        chars: Optional[tuple[int, int]] = None,
+        context: int = 0,
+        ignore_case: bool = False,
+    ) -> tuple[str, Optional[str]]:
+        """Search or page an archived observation for a tool-calling host.
+
+        The recall-command semantics of :func:`~onecomp.compaction.recovery.serve_recall`
+        (``formal-v1`` only), charged against ``recalls_per_step`` like
+        :meth:`handle_action`. Returns ``(exact text, note or None)``; the note
+        spells the call that continues a read in ``syntax``.
+        """
+        if self.service is None:
+            raise InvalidAction("searching and paging recalls require the formal-v1 profile")
+        self._charge_action_locked()
+        text, note = serve_recall(
+            self.service,
+            obs_id,
+            syntax=syntax,
+            grep=grep,
+            lines=lines,
+            chars=chars,
+            context=context,
+            ignore_case=ignore_case,
+            recall_step=self._step,
+        )
+        self._event(
+            "action",
+            action_kind="recall_search" if grep is not None else "recall_page",
+            obs_id=obs_id.lower(),
+            chars=len(text),
+            exact=True,
+        )
+        return text, note
+
+    def _charge_action_locked(self) -> None:
+        """Count one action against this response's allowance; the caller holds ``_lock``."""
+        limit = self.config.recall_limit
+        if limit is not None and self._actions_in_step >= limit:
+            raise InvalidAction("formal ARC action allowance exceeded for this model response")
+        self._actions_in_step += 1
 
     @_runner_operation
     def find_prior_executions(self, command: str) -> list[Any]:
@@ -481,7 +581,6 @@ class CompactionRunner:
     @_runner_operation
     def status(self) -> dict[str, Any]:
         """Return body-free runtime state suitable for CLI and analyzers."""
-        self._require_open()
         if self.archive is not None:
             stats = self.archive.stats()
             archive = {
@@ -515,9 +614,11 @@ class CompactionRunner:
             self._closed = True
 
     def _event(self, kind: str, **values: Any) -> None:
-        if self.config.max_telemetry_events == 0:
-            return
         with self._lock:
+            if kind == "compaction":
+                self._compactions += 1
+            if self.config.max_telemetry_events == 0:
+                return
             self._events.append(
                 {
                     "kind": kind,

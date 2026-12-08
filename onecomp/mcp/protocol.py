@@ -3,7 +3,9 @@
 Implements the newline-delimited JSON-RPC 2.0 framing used by the MCP
 stdio transport (one message per line) with only the Python standard
 library.  Supported methods: ``initialize``, ``notifications/initialized``,
-``ping``, ``tools/list``, and ``tools/call``.
+``ping``, ``tools/list``, and ``tools/call``.  A JSON-RPC batch is served
+when revision 2025-03-26, the one revision whose framing includes them,
+was negotiated.
 
 Classes:
     ToolDefinition: Tool metadata (name, description, JSON Schema) and handler.
@@ -16,10 +18,11 @@ Author: Yuma Ichikawa
 
 import inspect
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from logging import getLogger
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from ..__version__ import __version__
 
@@ -34,6 +37,8 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2024-11-05",
 )
 PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+# 2025-03-26 added JSON-RPC batches and 2025-06-18 removed them again.
+BATCH_PROTOCOL_VERSIONS = ("2025-03-26",)
 SERVER_NAME = "onecomp"
 
 # JSON-RPC 2.0 error codes
@@ -106,30 +111,42 @@ class MCPServer:
         self._reader = reader if reader is not None else sys.stdin
         self._writer = writer if writer is not None else sys.stdout
         self._tools: Dict[str, ToolDefinition] = {t.name: t for t in (tools or [])}
+        self._protocol_version: Optional[str] = None
 
     def serve_forever(self) -> None:
         """Process messages line by line until the input stream is closed."""
-        for line in self._reader:
-            line = line.strip()
-            if not line:
-                continue
-            response = self.handle_line(line)
-            if response is not None:
-                self._send(response)
+        serve_lines(self, self._reader, self._writer)
 
-    def handle_line(self, line: str) -> Optional[Dict[str, Any]]:
-        """Parse one JSON-RPC message line and return the response dict.
+    def handle_line(self, line: str) -> Union[Dict[str, Any], List[Dict[str, Any]], None]:
+        """Parse one JSON-RPC message line and return the response.
 
-        Returns ``None`` for notifications (messages without an ``id``).
+        Returns ``None`` for notifications (messages without an ``id``). A
+        batch, once revision 2025-03-26 is negotiated, is answered with the
+        list of its responses in order, or ``None`` if it held only
+        notifications.
         """
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
             return _error_response(None, PARSE_ERROR, "Parse error")
+        if isinstance(message, list) and self._protocol_version in BATCH_PROTOCOL_VERSIONS:
+            if not message:
+                return _error_response(None, INVALID_REQUEST, "Invalid request: empty batch")
+            responses = [self._handle_request(entry) for entry in message]
+            return [response for response in responses if response is not None] or None
+        return self._handle_request(message)
+
+    def _handle_request(self, message: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(message, dict):
             return _error_response(None, INVALID_REQUEST, "Invalid request")
         if message.get("jsonrpc") != "2.0":
-            return _error_response(None, INVALID_REQUEST, "Invalid request: jsonrpc must be '2.0'")
+            if "id" not in message:
+                return None
+            return _error_response(
+                message["id"] if valid_request_id(message["id"], allow_null=True) else None,
+                INVALID_REQUEST,
+                "Invalid request: jsonrpc must be '2.0'",
+            )
         return self.handle_message(message)
 
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -143,10 +160,14 @@ class MCPServer:
             without an ``id`` member is a JSON-RPC notification and never
             receives a response, not even on error.
         """
-        response = self._dispatch(message)
         if "id" not in message:
+            self._dispatch(message)
             return None
-        return response
+        if not valid_request_id(message["id"], allow_null=True):
+            return _error_response(
+                None, INVALID_REQUEST, "Invalid request: id must be a string, number, or null"
+            )
+        return self._dispatch(message)
 
     def _dispatch(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         method = message.get("method")
@@ -190,6 +211,7 @@ class MCPServer:
         protocol_version = (
             requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         )
+        self._protocol_version = protocol_version
         return {
             "protocolVersion": protocol_version,
             "capabilities": {"tools": {"listChanged": False}},
@@ -200,6 +222,8 @@ class MCPServer:
         if not isinstance(params, dict):
             raise _InvalidParams("tools/call params must be an object")
         name = params.get("name")
+        if not isinstance(name, str) or not name:
+            raise _InvalidParams("tools/call name must be a non-empty string")
         arguments = params.get("arguments")
         if arguments is None:
             arguments = {}
@@ -217,20 +241,76 @@ class MCPServer:
             raise _InvalidParams(f"Invalid arguments for tool {name}: {exc}") from exc
         try:
             result = tool.handler(**arguments)
+            # NaN and infinities are not JSON; report them as a tool error.
+            serialized = json.dumps(result, ensure_ascii=False, allow_nan=False)
         except Exception as exc:  # pylint: disable=broad-except
             logger.exception("Tool %s failed", name)
             return {
                 "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
                 "isError": True,
             }
-        return {
-            "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
-            "isError": False,
-        }
+        response = {"content": [{"type": "text", "text": serialized}], "isError": False}
+        if tool.output_schema is not None:
+            # Clients validate results of tools that declare an output schema
+            # against structuredContent and reject results without it.
+            response["structuredContent"] = result
+        return response
 
-    def _send(self, response: Dict[str, Any]) -> None:
-        self._writer.write(json.dumps(response, ensure_ascii=False) + "\n")
-        self._writer.flush()
+
+def serve_lines(server: Any, reader: Any, writer: Any) -> None:
+    """Answer each newline-delimited message until EOF; a bad line never ends the loop."""
+    for line in input_lines(reader):
+        if line is None:
+            response = _error_response(None, PARSE_ERROR, "Parse error: input is not UTF-8")
+        elif not line.strip():
+            continue
+        else:
+            response = server.handle_line(line.strip())
+        if response is not None:
+            writer.write(wire_json(response, writer) + "\n")
+            writer.flush()
+
+
+def input_lines(reader: Any) -> Iterator[Optional[str]]:
+    """Yield each input line, or ``None`` for a line that is not valid UTF-8.
+
+    A byte stream is decoded line by line so one malformed line cannot end
+    the server; text-only streams (for example ``io.StringIO``) are read as is.
+    """
+    buffer = getattr(reader, "buffer", None)
+    if buffer is None:
+        yield from reader
+        return
+    for raw in buffer:
+        try:
+            yield raw.decode("utf-8")
+        except UnicodeDecodeError:
+            yield None
+
+
+def wire_json(message: Union[Dict[str, Any], List[Dict[str, Any]]], writer: Any) -> str:
+    """Serialize one message or batch, ASCII-escaped when ``writer`` cannot encode it.
+
+    A lone surrogate (valid as a JSON escape) has no UTF-8 encoding; writing
+    it raw would raise inside the transport and end the server.
+    """
+    text = json.dumps(message, ensure_ascii=False)
+    try:
+        text.encode(getattr(writer, "encoding", None) or "utf-8")
+    except (UnicodeEncodeError, LookupError):
+        return json.dumps(message, ensure_ascii=True)
+    return text
+
+
+def valid_request_id(value: Any, *, allow_null: bool) -> bool:
+    """Return whether ``value`` is a JSON-RPC id: a string, a finite number, or null."""
+    if value is None:
+        return allow_null
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, (str, int))
 
 
 class _InvalidParams(ValueError):

@@ -41,83 +41,75 @@ Copyright 2025-2026 Fujitsu Ltd.
 Author: Yuma Ichikawa
 """
 
-from .compactor import (
-    DEFAULT_ACTION_REGEX,
-    DEFAULT_OBSERVATION_REGEX,
-    RESULT_MAX_CHARS,
-    SUMMARY_HEADER,
-    THOUGHT_MAX_CHARS,
-    compact_messages,
-    compact_messages_arc,
-    compact_messages_max,
-)
-from .config import CompactionConfig, CompactionDurability, CompactionProfile
-from .engine import (
-    PRIVATE_MESSAGE_KEYS,
-    ArcEngine,
-    ArcEngineConfig,
-    RecallError,
-    RecallOutcome,
-    sanitize_messages,
-)
-from .formal import (
-    BudgetExceeded,
-    FormalArcError,
-    InvalidAction,
-    RecallRequiresChunking,
-)
-from .protocol import (
-    RECALL_META_RE,
-    RECALL_RE,
-    SYSTEM_PROMPT_RECALL_SNIPPET,
-    format_citation,
-    format_meta_response,
-    format_recall_response,
-    looks_like_recall_intent,
-    normalise_cmd_signature,
-    parse_any_recall,
-    parse_recall,
-    parse_recall_meta,
-    suggest_closest_obs_id,
-)
-from .runner import CompactionRunner
-from .store import ObsRecord, ObsStore
+from importlib import import_module
+from typing import Any
 
-__all__ = [
-    "ArcEngine",
-    "ArcEngineConfig",
-    "CompactionConfig",
-    "CompactionDurability",
-    "CompactionProfile",
-    "CompactionRunner",
-    "BudgetExceeded",
-    "FormalArcError",
-    "InvalidAction",
-    "RecallRequiresChunking",
-    "DEFAULT_ACTION_REGEX",
-    "DEFAULT_OBSERVATION_REGEX",
-    "ObsRecord",
-    "ObsStore",
-    "PRIVATE_MESSAGE_KEYS",
-    "RECALL_META_RE",
-    "RECALL_RE",
-    "RESULT_MAX_CHARS",
-    "RecallError",
-    "RecallOutcome",
-    "SUMMARY_HEADER",
-    "SYSTEM_PROMPT_RECALL_SNIPPET",
-    "THOUGHT_MAX_CHARS",
-    "compact_messages",
-    "compact_messages_arc",
-    "compact_messages_max",
-    "format_citation",
-    "format_meta_response",
-    "format_recall_response",
-    "looks_like_recall_intent",
-    "normalise_cmd_signature",
-    "parse_any_recall",
-    "parse_recall",
-    "parse_recall_meta",
-    "sanitize_messages",
-    "suggest_closest_obs_id",
-]
+# Public names by the submodule that defines them. Each loads on first use,
+# so a host hook that needs one adapter does not import the whole package.
+_EXPORTS: dict[str, tuple[str, ...]] = {
+    ".compactor": (
+        "DEFAULT_ACTION_REGEX",
+        "DEFAULT_OBSERVATION_REGEX",
+        "RESULT_MAX_CHARS",
+        "SUMMARY_HEADER",
+        "THOUGHT_MAX_CHARS",
+        "compact_messages",
+        "compact_messages_arc",
+        "compact_messages_max",
+    ),
+    ".config": (
+        "CompactionConfig",
+        "CompactionDurability",
+        "CompactionProfile",
+    ),
+    ".engine": (
+        "PRIVATE_MESSAGE_KEYS",
+        "ArcEngine",
+        "ArcEngineConfig",
+        "RecallError",
+        "RecallOutcome",
+        "sanitize_messages",
+    ),
+    ".formal": (
+        "BudgetExceeded",
+        "FormalArcError",
+        "InvalidAction",
+        "RecallRequiresChunking",
+    ),
+    ".protocol": (
+        "RECALL_META_RE",
+        "RECALL_RE",
+        "SYSTEM_PROMPT_RECALL_SNIPPET",
+        "format_citation",
+        "format_meta_response",
+        "format_recall_response",
+        "looks_like_recall_intent",
+        "normalise_cmd_signature",
+        "parse_any_recall",
+        "parse_recall",
+        "parse_recall_meta",
+        "suggest_closest_obs_id",
+    ),
+    ".runner": ("CompactionRunner",),
+    ".store": (
+        "ObsRecord",
+        "ObsStore",
+    ),
+}
+_LAZY_ATTRS = {name: module for module, names in _EXPORTS.items() for name in names}
+
+__all__ = [*_LAZY_ATTRS]
+
+
+def __getattr__(name: str) -> Any:
+    """Load a public name on first access and cache it in this module."""
+    module = _LAZY_ATTRS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

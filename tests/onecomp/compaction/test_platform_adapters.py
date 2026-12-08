@@ -10,12 +10,16 @@ from onecomp.compaction.adapters.claude_code import (
 )
 from onecomp.compaction.adapters.codex import post_tool_use_output as codex_output
 from onecomp.compaction.adapters.hooks import _archive_path, process_post_tool_use
+from onecomp.compaction.config import CompactionConfig
 from onecomp.compaction.formal import (
     ArcCoreService,
     ArchiveCapacityExceeded,
     RecallRequiresChunking,
     SQLiteObservationArchive,
 )
+
+# Hooks leave outputs up to the inline threshold untouched; these exceed it.
+LONG = CompactionConfig.inline_max_chars + 1
 
 
 def test_claude_preserves_known_tool_shape_and_fails_open_for_unknown_shape():
@@ -75,13 +79,13 @@ def test_hook_commits_before_replacement_and_retries_idempotently(tmp_path, plat
         "hook_event_name": "PostToolUse",
         "tool_name": "Bash",
         "tool_input": {"command": "cat large.log"},
-        "tool_response": "NEEDLE\n" + "x" * 5000,
+        "tool_response": "NEEDLE\n" + "x\n" * LONG,
         "tool_use_id": "call-1",
     }
     first = process_post_tool_use(payload, platform=platform, hook_root=tmp_path)
     second = process_post_tool_use(payload, platform=platform, hook_root=tmp_path)
     rendered = str(first)
-    assert "§" in rendered and "NEEDLE" in rendered
+    assert "--obs-id=" in rendered and "NEEDLE" in rendered
     assert second == first
 
     archive_path = _archive_path(payload["session_id"], tmp_path)
@@ -98,7 +102,7 @@ def test_hook_keeps_identical_bodies_as_distinct_host_occurrences(tmp_path):
         "session_id": "occurrences",
         "tool_name": "Read",
         "tool_input": {"path": "same.txt"},
-        "tool_response": "same" * 1000,
+        "tool_response": "same\n" * LONG,
     }
     process_post_tool_use(
         {**payload, "tool_use_id": "call-a"}, platform="codex", hook_root=tmp_path
@@ -115,7 +119,7 @@ def test_hook_without_host_occurrence_id_never_content_deduplicates(tmp_path):
         "session_id": "no-host-id",
         "tool_name": "Read",
         "tool_input": {"path": "same.txt"},
-        "tool_response": "same" * 1000,
+        "tool_response": "same\n" * LONG,
     }
     process_post_tool_use(payload, platform="codex", hook_root=tmp_path)
     process_post_tool_use(payload, platform="codex", hook_root=tmp_path)
@@ -130,7 +134,7 @@ def test_hook_full_recall_is_bounded_but_exact_chunks_reconstruct(tmp_path):
         "session_id": "bounded",
         "tool_name": "Read",
         "tool_input": {"path": "huge.txt"},
-        "tool_response": "0123456789" * 100,
+        "tool_response": "0123456789" * LONG,
         "tool_use_id": "call-huge",
     }
     process_post_tool_use(
@@ -162,7 +166,7 @@ def test_hook_archive_quota_fails_before_emitting_a_false_citation(tmp_path):
         "session_id": "quota-session",
         "tool_name": "Read",
         "tool_input": {"path": "large.txt"},
-        "tool_response": "x" * 1000,
+        "tool_response": "x" * LONG,
         "tool_use_id": "call-quota",
     }
     with pytest.raises(ArchiveCapacityExceeded, match="quota exceeded"):
