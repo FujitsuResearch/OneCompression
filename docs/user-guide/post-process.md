@@ -325,8 +325,11 @@ serve different purposes:
 
 Evaluation preparation calls extensions in declaration order, then quantization
 `prepare_evaluation()`. A normal evaluation resumes quantization first, then
-extensions in reverse order. A failing preparation hook must undo its own
-partial changes: only successfully prepared extensions are unwound automatically.
+extensions in reverse order. If an extension's `prepare_evaluation()` raises,
+Lab calls `resume_training()` on that extension first, then on previously
+prepared extensions in reverse order. Extensions whose preparation was never
+attempted are skipped. Implement `resume_training()` so it can restore training
+state even when preparation completed only partially.
 
 Single-device `GlobalPTQ` still selects the best periodic evaluation that
 strictly improves the initial KL. It restores the quantization inference snapshot
