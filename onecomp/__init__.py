@@ -66,6 +66,17 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "BlockWisePTQ": (".post_process", "BlockWisePTQ"),
     "GlobalPTQ": (".post_process", "GlobalPTQ"),
     "GlobalPTQDistributed": (".post_process", "GlobalPTQDistributed"),
+    "QuantizationModuleState": (".post_process", "QuantizationModuleState"),
+    "QuantizationTrainingState": (".post_process", "QuantizationTrainingState"),
+    "QuantizationTrainingStateFactory": (".post_process", "QuantizationTrainingStateFactory"),
+    "decorate_quantization_training_state": (
+        ".post_process",
+        "decorate_quantization_training_state",
+    ),
+    "TrainingContext": (".post_process", "TrainingContext"),
+    "TrainingExtension": (".post_process", "TrainingExtension"),
+    "TrainingOutcome": (".post_process", "TrainingOutcome"),
+    "TrainingPhase": (".post_process", "TrainingPhase"),
     "RouterFineTuning": (".post_process", "RouterFineTuning"),
     "PostProcessLoraSFT": (".post_process", "PostProcessLoraSFT"),
     "PostProcessLoraTeacherOnlySFT": (

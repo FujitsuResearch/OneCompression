@@ -46,7 +46,7 @@ def compute_ntp_loss(
 
     Computes standard causal LM loss where position *t* predicts
     token at position *t+1*.  When used with ``w_ntp > 0`` and
-    ``w_distill = 0``, this enables pure QAT (no teacher dependency).
+    ``w_distill = 0``, this uses an NTP-only objective with no teacher dependency.
     """
     shift_logits = logits[:, :-1, :].contiguous().float()
     shift_labels = input_ids[:, 1:].contiguous()

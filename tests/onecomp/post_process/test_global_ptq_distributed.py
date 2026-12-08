@@ -116,6 +116,161 @@ class TestKDDataset:
 class TestGlobalPTQTrainerEvaluation:
     """Regression tests for inference-path evaluation and rollback."""
 
+    def test_pretraining_evaluation_does_not_initialize_trainer_backend(self, monkeypatch):
+        from transformers import Trainer
+
+        from onecomp.post_process._global_ptq.trainer import _GlobalPTQTrainer
+        from onecomp.post_process._global_ptq.training_state import (
+            _QuantizationTrainingState,
+        )
+
+        model = nn.Linear(2, 2)
+        dataset = [
+            {"input_ids": torch.tensor([1, 2])},
+            {"input_ids": torch.tensor([3, 4])},
+        ]
+        trainer = object.__new__(_GlobalPTQTrainer)
+        trainer.model = model
+        trainer.eval_dataset = dataset
+        trainer.args = SimpleNamespace(eval_batch_size=1)
+        trainer.data_collator = lambda items: {
+            "input_ids": torch.stack([item["input_ids"] for item in items])
+        }
+        trainer.training_context = SimpleNamespace(device=torch.device("cpu"))
+        trainer.quantization_state = _QuantizationTrainingState("gptq", [], {})
+        trainer.training_extensions = ()
+        trainer.compute_loss = lambda _model, inputs: inputs["input_ids"].float().mean()
+        monkeypatch.setattr(
+            Trainer,
+            "evaluate",
+            lambda *_args, **_kwargs: pytest.fail("Trainer backend must not be initialized"),
+        )
+
+        result = trainer.evaluate_before_training()
+
+        assert result == {"eval_loss": 2.5}
+        assert model.training
+
+    def test_extensions_wrap_evaluation_in_declaration_order(self, monkeypatch):
+        from transformers import Trainer
+
+        from onecomp.post_process._global_ptq.trainer import _GlobalPTQTrainer
+        from onecomp.post_process._global_ptq.training_state import (
+            _QuantizationTrainingState,
+        )
+        from onecomp.post_process.training_extension import TrainingExtension
+
+        events = []
+
+        class _Extension(TrainingExtension):
+            def __init__(self, name):
+                self.name = name
+
+            def prepare_evaluation(self, context):
+                events.append(f"prepare:{self.name}")
+
+            def resume_training(self, context):
+                events.append(f"resume:{self.name}")
+
+        monkeypatch.setattr(Trainer, "evaluate", lambda *_args, **_kwargs: {"eval_loss": 1.0})
+        trainer = object.__new__(_GlobalPTQTrainer)
+        trainer.quantization_state = _QuantizationTrainingState("gptq", [], {})
+        trainer.training_context = object()
+        trainer.training_extensions = (_Extension("first"), _Extension("second"))
+
+        assert trainer.evaluate() == {"eval_loss": 1.0}
+        assert events == ["prepare:first", "prepare:second", "resume:second", "resume:first"]
+
+    def test_evaluation_materializes_dbf_inference_state(self):
+        from onecomp.post_process._global_ptq.trainer import _GlobalPTQTrainer
+
+        events = []
+        trainer = object.__new__(_GlobalPTQTrainer)
+        trainer.quantization_state = SimpleNamespace(
+            prepare_evaluation=lambda **kwargs: events.append(("prepare", kwargs)),
+            resume_training=lambda: events.append(("resume", {})),
+        )
+        trainer.training_context = object()
+        trainer.training_extensions = ()
+
+        prepared_extensions = trainer._prepare_evaluation_state()
+        trainer._resume_training_state(prepared_extensions)
+
+        assert events == [
+            ("prepare", {"materialize_dbf": True}),
+            ("resume", {}),
+        ]
+
+    def test_final_evaluation_state_remains_prepared_until_resumed(self, monkeypatch):
+        from transformers import Trainer
+
+        from onecomp.post_process._global_ptq.trainer import _GlobalPTQTrainer
+        from onecomp.post_process.training_extension import TrainingExtension
+
+        parameter = nn.Parameter(torch.tensor([1.0]))
+
+        class _EvaluationWeights(TrainingExtension):
+            def prepare_evaluation(self, context):
+                self.backup = parameter.detach().clone()
+                parameter.data.fill_(2.0)
+
+            def resume_training(self, context):
+                parameter.data.copy_(self.backup)
+
+        monkeypatch.setattr(
+            Trainer,
+            "evaluate",
+            lambda *_args, **_kwargs: {
+                "eval_loss": float(parameter.detach().item()),
+            },
+        )
+        trainer = object.__new__(_GlobalPTQTrainer)
+        trainer.quantization_state = SimpleNamespace(
+            prepare_evaluation=lambda **_kwargs: None,
+            resume_training=lambda: None,
+        )
+        trainer.training_context = object()
+        trainer.training_extensions = (_EvaluationWeights(),)
+
+        result, prepared_extensions = trainer.evaluate_with_prepared_state()
+
+        assert result == {"eval_loss": 2.0}
+        assert parameter.item() == 2.0
+        trainer._resume_training_state(prepared_extensions)
+        assert parameter.item() == 1.0
+
+    def test_extension_prepare_failure_restores_training_state(self):
+        from onecomp.post_process._global_ptq.trainer import _GlobalPTQTrainer
+        from onecomp.post_process._global_ptq.training_state import (
+            _QuantizationTrainingState,
+        )
+        from onecomp.post_process.training_extension import TrainingExtension
+
+        events = []
+
+        class _Extension(TrainingExtension):
+            def __init__(self, name, fail=False):
+                self.name = name
+                self.fail = fail
+
+            def prepare_evaluation(self, context):
+                events.append(f"prepare:{self.name}")
+                if self.fail:
+                    raise RuntimeError("prepare failed")
+
+            def resume_training(self, context):
+                events.append(f"resume:{self.name}")
+
+        trainer = object.__new__(_GlobalPTQTrainer)
+        trainer.quantization_state = _QuantizationTrainingState("gptq", [], {})
+        trainer.training_context = object()
+        trainer.training_extensions = (_Extension("first"), _Extension("second", fail=True))
+
+        with pytest.raises(RuntimeError, match="prepare failed"):
+            trainer._prepare_evaluation_state()
+
+        assert events == ["prepare:first", "prepare:second", "resume:second", "resume:first"]
+
     def test_mdbf_evaluate_uses_original_forward(self, monkeypatch):
         from transformers import Trainer
 
@@ -124,6 +279,9 @@ class TestGlobalPTQTrainerEvaluation:
             setup_mdbf_differentiable,
         )
         from onecomp.post_process._global_ptq.trainer import _GlobalPTQTrainer
+        from onecomp.post_process._global_ptq.training_state import (
+            _QuantizationTrainingState,
+        )
         from tests.onecomp.post_process.test_global_ptq_mdbf_adapter import _make_model
 
         model = _make_model()
@@ -138,9 +296,13 @@ class TestGlobalPTQTrainerEvaluation:
 
         monkeypatch.setattr(Trainer, "evaluate", fake_evaluate)
         trainer = object.__new__(_GlobalPTQTrainer)
-        trainer.method = "mdbf"
-        trainer.mdbf_modules = modules
-        trainer.original_forwards = original_forwards
+        trainer.quantization_state = _QuantizationTrainingState(
+            "mdbf",
+            modules,
+            original_forwards,
+        )
+        trainer.training_context = object()
+        trainer.training_extensions = ()
 
         assert trainer.evaluate() == {"eval_loss": 1.0}
         assert layer.forward != original_forwards["layer"]
@@ -154,6 +316,829 @@ class TestGlobalPTQTrainerEvaluation:
         from onecomp.post_process.global_ptq_distributed import _should_rollback
 
         assert _should_rollback(baseline_loss, final_loss) is expected
+
+
+class TestTrainingExtension:
+    """Tests for the public training customisation contract."""
+
+    def test_epoch_start_is_forwarded_in_declaration_order(self):
+        from onecomp.post_process._global_ptq.trainer import (
+            _TrainingExtensionCallback,
+        )
+        from onecomp.post_process.training_extension import TrainingExtension
+
+        events = []
+
+        class _Extension(TrainingExtension):
+            def __init__(self, name):
+                self.name = name
+
+            def on_epoch_start(self, context, epoch, total_epochs):
+                events.append((self.name, context, epoch, total_epochs))
+
+            def after_optimizer_step(self, context, optimizer):
+                events.append((self.name, context, optimizer))
+
+        context = object()
+        callback = _TrainingExtensionCallback(
+            context,
+            (_Extension("first"), _Extension("second")),
+        )
+        control = object()
+        optimizer = object()
+
+        result = callback.on_epoch_begin(
+            SimpleNamespace(num_train_epochs=2.5),
+            SimpleNamespace(epoch=1.25),
+            control,
+        )
+        optimizer_result = callback.on_optimizer_step(
+            SimpleNamespace(),
+            SimpleNamespace(),
+            control,
+            optimizer=optimizer,
+        )
+
+        assert result is control
+        assert optimizer_result is control
+        assert events == [
+            ("first", context, 1, 3),
+            ("second", context, 1, 3),
+            ("first", context, optimizer),
+            ("second", context, optimizer),
+        ]
+
+    def test_additional_loss_is_added(self):
+        from onecomp.post_process._global_ptq.trainer import _GlobalPTQTrainer
+        from onecomp.post_process.training_extension import (
+            TrainingContext,
+            TrainingExtension,
+            TrainingPhase,
+        )
+
+        class _Model(nn.Module):
+            def forward(self, input_ids):
+                logits = input_ids.float().unsqueeze(-1).repeat(1, 1, 3)
+                return (logits,)
+
+        class _Extension(TrainingExtension):
+            def additional_loss(self, context, phase, inputs, student_logits):
+                assert context.model is model
+                assert phase is TrainingPhase.TRAIN
+                assert inputs["input_ids"].shape == student_logits.shape[:2]
+                return student_logits.new_tensor(2.0)
+
+        model = _Model()
+        trainer = object.__new__(_GlobalPTQTrainer)
+        trainer.teacher_model = None
+        trainer.teacher_device = None
+        trainer.w_distill = 0.0
+        trainer.w_ntp = 0.0
+        trainer.training_context = TrainingContext(
+            model,
+            "gptq",
+            torch.device("cpu"),
+            global_rank=0,
+            local_rank=0,
+            world_size=1,
+        )
+        trainer.training_extensions = (_Extension(),)
+
+        model.train()
+        loss = trainer.compute_loss(model, {"input_ids": torch.ones(1, 4, dtype=torch.long)})
+        assert loss.item() == pytest.approx(2.0)
+
+    def test_additional_loss_is_excluded_from_evaluation(self):
+        from onecomp.post_process._global_ptq.trainer import _GlobalPTQTrainer
+        from onecomp.post_process.training_extension import TrainingContext, TrainingExtension
+
+        class _Model(nn.Module):
+            def forward(self, input_ids):
+                logits = input_ids.float().unsqueeze(-1).repeat(1, 1, 3)
+                return (logits,)
+
+        class _Extension(TrainingExtension):
+            def additional_loss(self, *_args):
+                raise AssertionError("evaluation must not invoke additional_loss")
+
+        model = _Model()
+        trainer = object.__new__(_GlobalPTQTrainer)
+        trainer.teacher_model = None
+        trainer.teacher_device = None
+        trainer.w_distill = 0.0
+        trainer.w_ntp = 0.0
+        trainer.training_context = TrainingContext(
+            model,
+            "gptq",
+            torch.device("cpu"),
+            global_rank=0,
+            local_rank=0,
+            world_size=1,
+        )
+        trainer.training_extensions = (_Extension(),)
+
+        model.eval()
+        loss = trainer.compute_loss(model, {"input_ids": torch.ones(1, 4, dtype=torch.long)})
+        assert loss.item() == pytest.approx(0.0)
+
+    def test_default_extension_is_none_and_not_persisted(self):
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+
+        process = GlobalPTQDistributed()
+        assert process.training_extension is None
+        assert "training_extension" not in process.build_metadata()["config"]
+
+    def test_cleanup_error_is_suppressed_after_training_failure(self, caplog):
+        from onecomp.post_process.global_ptq_distributed import _cleanup_training_extension
+        from onecomp.post_process.training_extension import (
+            TrainingContext,
+            TrainingExtension,
+            TrainingOutcome,
+        )
+
+        class _FailingExtension(TrainingExtension):
+            def cleanup(self, context, outcome):
+                raise RuntimeError("cleanup failed")
+
+        context = TrainingContext(
+            nn.Linear(1, 1),
+            "gptq",
+            torch.device("cpu"),
+            global_rank=0,
+            local_rank=0,
+            world_size=1,
+        )
+        _cleanup_training_extension(_FailingExtension(), context, TrainingOutcome.FAILED)
+
+        assert "cleanup failed after training failure" in caplog.text
+
+    def test_cleanup_error_is_raised_after_successful_training(self):
+        from onecomp.post_process.global_ptq_distributed import _cleanup_training_extension
+        from onecomp.post_process.training_extension import (
+            TrainingContext,
+            TrainingExtension,
+            TrainingOutcome,
+        )
+
+        class _FailingExtension(TrainingExtension):
+            def cleanup(self, context, outcome):
+                raise RuntimeError("cleanup failed")
+
+        context = TrainingContext(
+            nn.Linear(1, 1),
+            "gptq",
+            torch.device("cpu"),
+            global_rank=0,
+            local_rank=0,
+            world_size=1,
+        )
+        error = _cleanup_training_extension(
+            _FailingExtension(), context, TrainingOutcome.COMMITTED
+        )
+
+        assert isinstance(error, RuntimeError)
+        assert str(error) == "cleanup failed"
+
+    def test_commit_failure_rolls_back_and_completes_cleanup(self, monkeypatch, tmp_path):
+        from onecomp import calibration
+        from onecomp.post_process._global_ptq import gptq_adapter, helpers, trainer
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+
+        events = []
+
+        class _Trainer:
+            def __init__(self, **_kwargs):
+                self.state = SimpleNamespace(log_history=[])
+                self._evaluations = iter((1.0, 0.5))
+
+            def evaluate(self):
+                return {"eval_loss": next(self._evaluations)}
+
+            def evaluate_with_prepared_state(self):
+                return {"eval_loss": next(self._evaluations)}, ()
+
+            def _resume_training_state(self, prepared_extensions):
+                assert prepared_extensions == ()
+
+            def train(self):
+                return SimpleNamespace(training_loss=0.5)
+
+        model = nn.Linear(1, 1)
+        model.config = SimpleNamespace(use_cache=True)
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("gptq", []))
+        monkeypatch.setattr(
+            calibration,
+            "prepare_calibration_dataset",
+            lambda **_kwargs: {"input_ids": torch.zeros((1, 4), dtype=torch.long)},
+        )
+        monkeypatch.setattr(
+            gptq_adapter,
+            "save_gptq_state",
+            lambda _modules: events.append("snapshot") or {},
+        )
+        monkeypatch.setattr(
+            gptq_adapter,
+            "setup_gptq_differentiable",
+            lambda _modules, _dev: ({}, [model.weight]),
+        )
+
+        def fail_commit(_modules):
+            events.append("commit")
+            raise RuntimeError("commit failed")
+
+        monkeypatch.setattr(gptq_adapter, "write_back_gptq_params", fail_commit)
+        monkeypatch.setattr(
+            gptq_adapter,
+            "load_gptq_state",
+            lambda *_args: events.append("rollback"),
+        )
+        monkeypatch.setattr(
+            gptq_adapter,
+            "restore_gptq_original",
+            lambda *_args, cleanup=False: events.append(f"cleanup:{cleanup}"),
+        )
+        monkeypatch.setattr(trainer, "_GlobalPTQTrainer", _Trainer)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        process = GlobalPTQDistributed(
+            w_distill=0.0,
+            w_ntp=1.0,
+            use_gradient_checkpointing=False,
+            bf16=False,
+            output_dir=str(tmp_path),
+        )
+
+        with pytest.raises(RuntimeError, match="commit failed"):
+            process._run(model, SimpleNamespace(load_tokenizer=lambda: object()))
+
+        assert events == ["snapshot", "commit", "rollback", "cleanup:True"]
+        assert {parameter.device.type for parameter in model.parameters()} == {"cpu"}
+        assert all(not parameter.requires_grad for parameter in model.parameters())
+        assert model.training is False
+        assert model.config.use_cache is True
+
+    def test_cleanup_error_waits_for_mandatory_cleanup(self, monkeypatch, tmp_path):
+        from onecomp import calibration
+        from onecomp.post_process._global_ptq import gptq_adapter, helpers, trainer
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+        from onecomp.post_process.training_extension import TrainingExtension, TrainingOutcome
+
+        class _TrackingModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(1))
+                self.config = SimpleNamespace(use_cache=True)
+                self.cpu_called = False
+                self.eval_called = False
+
+            def cpu(self):
+                self.cpu_called = True
+                return super().cpu()
+
+            def eval(self):
+                self.eval_called = True
+                return super().eval()
+
+        class _FailingExtension(TrainingExtension):
+            def cleanup(self, context, outcome):
+                assert outcome is TrainingOutcome.COMMITTED
+                raise RuntimeError("cleanup failed")
+
+        class _Trainer:
+            def __init__(self, **_kwargs):
+                self.state = SimpleNamespace(log_history=[])
+                self._evaluations = iter((1.0, 0.5))
+
+            def evaluate(self):
+                return {"eval_loss": next(self._evaluations)}
+
+            def evaluate_with_prepared_state(self):
+                return {"eval_loss": next(self._evaluations)}, ()
+
+            def _resume_training_state(self, prepared_extensions):
+                assert prepared_extensions == ()
+
+            def train(self):
+                return SimpleNamespace(training_loss=0.5)
+
+        restored = []
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("gptq", []))
+        monkeypatch.setattr(
+            calibration,
+            "prepare_calibration_dataset",
+            lambda **_kwargs: {"input_ids": torch.zeros((1, 4), dtype=torch.long)},
+        )
+        monkeypatch.setattr(gptq_adapter, "save_gptq_state", lambda _modules: {})
+        monkeypatch.setattr(
+            gptq_adapter,
+            "setup_gptq_differentiable",
+            lambda _modules, _dev: ({}, [model.weight]),
+        )
+        monkeypatch.setattr(
+            gptq_adapter,
+            "restore_gptq_original",
+            lambda *_args, **_kwargs: restored.append(True),
+        )
+        monkeypatch.setattr(trainer, "_GlobalPTQTrainer", _Trainer)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        model = _TrackingModel()
+        process = GlobalPTQDistributed(
+            w_distill=0.0,
+            w_ntp=1.0,
+            use_gradient_checkpointing=False,
+            bf16=False,
+            output_dir=str(tmp_path),
+            training_extension=_FailingExtension(),
+        )
+        model_config = SimpleNamespace(load_tokenizer=lambda: object())
+
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            process._run(model, model_config)
+
+        assert restored == [True]
+        assert model.cpu_called
+        assert model.eval_called
+        assert model.weight.requires_grad is False
+
+    def test_context_separates_global_and_local_rank(self, monkeypatch):
+        from onecomp.post_process.global_ptq_distributed import _build_training_context
+
+        monkeypatch.setenv("RANK", "5")
+        monkeypatch.setenv("LOCAL_RANK", "1")
+        monkeypatch.setenv("WORLD_SIZE", "8")
+        model = nn.Linear(1, 1)
+        context = _build_training_context(model, "gptq", torch.device("cpu"))
+
+        assert context.model is model
+        assert context.method == "gptq"
+        assert context.device == torch.device("cpu")
+        assert context.global_rank == 5
+        assert context.local_rank == 1
+        assert context.world_size == 8
+
+    def test_extensions_restore_state_and_cleanup_in_reverse_order(self, monkeypatch, tmp_path):
+        from onecomp import calibration
+        from onecomp.post_process._global_ptq import gptq_adapter, helpers, trainer
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+        from onecomp.post_process.training_extension import TrainingExtension, TrainingOutcome
+
+        events = []
+
+        class _Extension(TrainingExtension):
+            def __init__(self, name):
+                self.name = name
+                self.value = 0
+
+            def setup(self, context):
+                self.value = 1
+                events.append(f"setup:{self.name}")
+
+            def snapshot_state(self, context):
+                events.append(f"snapshot:{self.name}")
+                return self.value
+
+            def update_parameter_groups(self, context, parameter_groups):
+                events.append(f"groups:{self.name}")
+                return parameter_groups
+
+            def restore_state(self, context, state):
+                self.value = state
+                events.append(f"restore:{self.name}")
+
+            def cleanup(self, context, outcome):
+                assert self.value == 1
+                assert outcome is TrainingOutcome.ROLLED_BACK
+                events.append(f"cleanup:{self.name}")
+
+        class _Trainer:
+            def __init__(self, **_kwargs):
+                self.state = SimpleNamespace(log_history=[])
+                self._evaluations = iter((1.0, 2.0))
+
+            def evaluate(self):
+                return {"eval_loss": next(self._evaluations)}
+
+            def evaluate_with_prepared_state(self):
+                return {"eval_loss": next(self._evaluations)}, ()
+
+            def _resume_training_state(self, prepared_extensions):
+                assert prepared_extensions == ()
+
+            def train(self):
+                first.value = 9
+                second.value = 9
+                return SimpleNamespace(training_loss=2.0)
+
+        model = nn.Linear(1, 1)
+        model.config = SimpleNamespace(use_cache=True)
+        first = _Extension("first")
+        second = _Extension("second")
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("gptq", []))
+        monkeypatch.setattr(
+            calibration,
+            "prepare_calibration_dataset",
+            lambda **_kwargs: {"input_ids": torch.zeros((1, 4), dtype=torch.long)},
+        )
+        monkeypatch.setattr(gptq_adapter, "save_gptq_state", lambda _modules: {})
+        monkeypatch.setattr(
+            gptq_adapter,
+            "setup_gptq_differentiable",
+            lambda _modules, _dev: ({}, [model.weight]),
+        )
+        monkeypatch.setattr(gptq_adapter, "load_gptq_state", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(gptq_adapter, "restore_gptq_original", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(trainer, "_GlobalPTQTrainer", _Trainer)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        process = GlobalPTQDistributed(
+            w_distill=0.0,
+            w_ntp=1.0,
+            use_gradient_checkpointing=False,
+            bf16=False,
+            output_dir=str(tmp_path),
+            training_extensions=(first, second),
+        )
+        result = process._run(model, SimpleNamespace(load_tokenizer=lambda: object()))
+
+        assert result == {"global_executed": True, "method": "gptq"}
+        assert events == [
+            "setup:first",
+            "snapshot:first",
+            "groups:first",
+            "setup:second",
+            "snapshot:second",
+            "groups:second",
+            "restore:second",
+            "restore:first",
+            "cleanup:second",
+            "cleanup:first",
+        ]
+
+    def test_extension_state_is_restored_after_training_failure(self, monkeypatch, tmp_path):
+        from onecomp import calibration
+        from onecomp.post_process._global_ptq import gptq_adapter, helpers, trainer
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+        from onecomp.post_process.training_extension import TrainingExtension, TrainingOutcome
+
+        class _Extension(TrainingExtension):
+            def __init__(self):
+                self.value = 0
+                self.outcome = None
+
+            def setup(self, context):
+                self.value = 1
+
+            def snapshot_state(self, context):
+                return self.value
+
+            def restore_state(self, context, state):
+                self.value = state
+
+            def cleanup(self, context, outcome):
+                self.outcome = outcome
+
+        class _Trainer:
+            def __init__(self, **_kwargs):
+                self.state = SimpleNamespace(log_history=[])
+
+            def evaluate(self):
+                return {"eval_loss": 1.0}
+
+            def train(self):
+                extension.value = 9
+                raise RuntimeError("training failed")
+
+        model = nn.Linear(1, 1)
+        model.config = SimpleNamespace(use_cache=True)
+        extension = _Extension()
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("gptq", []))
+        monkeypatch.setattr(
+            calibration,
+            "prepare_calibration_dataset",
+            lambda **_kwargs: {"input_ids": torch.zeros((1, 4), dtype=torch.long)},
+        )
+        monkeypatch.setattr(gptq_adapter, "save_gptq_state", lambda _modules: {})
+        monkeypatch.setattr(
+            gptq_adapter,
+            "setup_gptq_differentiable",
+            lambda _modules, _dev: ({}, [model.weight]),
+        )
+        monkeypatch.setattr(gptq_adapter, "load_gptq_state", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(gptq_adapter, "restore_gptq_original", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(trainer, "_GlobalPTQTrainer", _Trainer)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        process = GlobalPTQDistributed(
+            w_distill=0.0,
+            w_ntp=1.0,
+            use_gradient_checkpointing=False,
+            bf16=False,
+            output_dir=str(tmp_path),
+            training_extension=extension,
+        )
+
+        with pytest.raises(RuntimeError, match="training failed"):
+            process._run(model, SimpleNamespace(load_tokenizer=lambda: object()))
+
+        assert extension.value == 1
+        assert extension.outcome is TrainingOutcome.FAILED
+
+    def test_state_cleanup_errors_preserve_training_failure(self, monkeypatch, tmp_path):
+        from onecomp import calibration
+        from onecomp.post_process._global_ptq import helpers, trainer
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        events = []
+
+        class _State:
+            method = "gptq"
+            module_states = ()
+
+            def snapshot(self):
+                events.append(("snapshot", None))
+                return None
+
+            def setup(self, device, *, ste_k=2.0):
+                events.append(("setup", device.type))
+                return [model.weight], []
+
+            def update_parameter_groups(self, parameter_groups):
+                return parameter_groups
+
+            def rollback(self, state):
+                events.append(("rollback", state))
+                raise RuntimeError("rollback failed")
+
+            def cleanup(self):
+                events.append(("cleanup", None))
+                raise RuntimeError("cleanup failed")
+
+        class _Trainer:
+            def __init__(self, **_kwargs):
+                self.state = SimpleNamespace(log_history=[])
+
+            def evaluate(self):
+                return {"eval_loss": 1.0}
+
+            def train(self):
+                raise RuntimeError("training failed")
+
+        model = nn.Linear(1, 1)
+        model.config = SimpleNamespace(use_cache=True)
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("gptq", []))
+        monkeypatch.setattr(
+            calibration,
+            "prepare_calibration_dataset",
+            lambda **_kwargs: {"input_ids": torch.zeros((1, 4), dtype=torch.long)},
+        )
+        monkeypatch.setattr(trainer, "_GlobalPTQTrainer", _Trainer)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        process = GlobalPTQDistributed(
+            w_distill=0.0,
+            w_ntp=1.0,
+            use_gradient_checkpointing=False,
+            bf16=False,
+            output_dir=str(tmp_path),
+            training_state_factory=lambda _state, _modules: _State(),
+        )
+
+        with pytest.raises(RuntimeError, match="training failed"):
+            process._run(model, SimpleNamespace(load_tokenizer=lambda: object()))
+
+        assert events == [
+            ("snapshot", None),
+            ("setup", "cpu"),
+            ("rollback", None),
+            ("cleanup", None),
+        ]
+        assert {parameter.device.type for parameter in model.parameters()} == {"cpu"}
+        assert all(not parameter.requires_grad for parameter in model.parameters())
+        assert model.training is False
+
+    def test_cleanup_errors_preserve_resume_failure_after_commit(self, monkeypatch, tmp_path):
+        from onecomp import calibration
+        from onecomp.post_process._global_ptq import helpers, trainer
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+
+        class _State:
+            method = "gptq"
+            module_states = ()
+
+            def snapshot(self):
+                return {}
+
+            def setup(self, device, *, ste_k=2.0):
+                return [model.weight], []
+
+            def update_parameter_groups(self, parameter_groups):
+                return parameter_groups
+
+            def commit(self):
+                return None
+
+            def cleanup(self):
+                raise RuntimeError("cleanup failed")
+
+        class _Trainer:
+            def __init__(self, **_kwargs):
+                self.state = SimpleNamespace(log_history=[])
+
+            def evaluate(self):
+                return {"eval_loss": 1.0}
+
+            def train(self):
+                return SimpleNamespace(training_loss=0.5)
+
+            def evaluate_with_prepared_state(self):
+                return {"eval_loss": 0.5}, ()
+
+            def _commit_evaluation_state(self, prepared_extensions):
+                raise RuntimeError("resume failed")
+
+            def _resume_training_state(self, prepared_extensions):
+                raise RuntimeError("resume failed")
+
+        model = nn.Linear(1, 1)
+        model.config = SimpleNamespace(use_cache=True)
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("gptq", []))
+        monkeypatch.setattr(
+            calibration,
+            "prepare_calibration_dataset",
+            lambda **_kwargs: {"input_ids": torch.zeros((1, 4), dtype=torch.long)},
+        )
+        monkeypatch.setattr(trainer, "_GlobalPTQTrainer", _Trainer)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        process = GlobalPTQDistributed(
+            w_distill=0.0,
+            w_ntp=1.0,
+            use_gradient_checkpointing=False,
+            bf16=False,
+            output_dir=str(tmp_path),
+            training_state_factory=lambda _state, _modules: _State(),
+        )
+
+        with pytest.raises(RuntimeError, match="resume failed"):
+            process._run(model, SimpleNamespace(load_tokenizer=lambda: object()))
+
+        assert {parameter.device.type for parameter in model.parameters()} == {"cpu"}
+        assert all(not parameter.requires_grad for parameter in model.parameters())
+        assert model.training is False
+
+    def test_commit_restores_evaluated_state_after_extension_resume(self, monkeypatch, tmp_path):
+        from onecomp import calibration
+        from onecomp.post_process._global_ptq import helpers, trainer
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+        from onecomp.post_process.training_extension import TrainingExtension
+
+        class _State:
+            method = "dbf"
+            module_states = ()
+
+            def snapshot(self):
+                return model.weight.detach().clone()
+
+            def setup(self, device, *, ste_k=2.0):
+                return [model.weight], []
+
+            def update_parameter_groups(self, parameter_groups):
+                return parameter_groups
+
+            def prepare_evaluation(self, **kwargs):
+                assert kwargs == {"materialize_dbf": True}
+
+            def resume_training(self):
+                return None
+
+            def restore_snapshot(self, state):
+                model.weight.data.copy_(state)
+
+            def commit(self):
+                return None
+
+            def cleanup(self):
+                return None
+
+        class _EvaluationWeights(TrainingExtension):
+            def prepare_evaluation(self, context):
+                self.backup = model.weight.detach().clone()
+                model.weight.data.fill_(7.0)
+
+            def resume_training(self, context):
+                model.weight.data.copy_(self.backup)
+
+        class _Trainer:
+            def __init__(self, **kwargs):
+                self.state = SimpleNamespace(log_history=[])
+                self.quantization_state = kwargs["quantization_state"]
+                self.training_context = kwargs["training_context"]
+                self.training_extensions = kwargs["training_extensions"]
+
+            def evaluate(self):
+                return {"eval_loss": 10.0}
+
+            def train(self):
+                model.weight.data.fill_(3.0)
+                return SimpleNamespace(training_loss=3.0)
+
+            def evaluate_with_prepared_state(self):
+                for extension in self.training_extensions:
+                    extension.prepare_evaluation(self.training_context)
+                self.quantization_state.prepare_evaluation(materialize_dbf=True)
+                return {"eval_loss": 5.0}, list(self.training_extensions)
+
+            def _resume_training_state(self, prepared_extensions):
+                self.quantization_state.resume_training()
+                for extension in reversed(prepared_extensions):
+                    extension.resume_training(self.training_context)
+
+        model = nn.Linear(1, 1, bias=False)
+        model.config = SimpleNamespace(use_cache=True)
+        model.weight.data.fill_(1.0)
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("dbf", []))
+        monkeypatch.setattr(
+            calibration,
+            "prepare_calibration_dataset",
+            lambda **_kwargs: {"input_ids": torch.zeros((1, 4), dtype=torch.long)},
+        )
+        monkeypatch.setattr(trainer, "_GlobalPTQTrainer", _Trainer)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        process = GlobalPTQDistributed(
+            w_distill=0.0,
+            w_ntp=1.0,
+            use_gradient_checkpointing=False,
+            bf16=False,
+            output_dir=str(tmp_path),
+            training_extension=_EvaluationWeights(),
+            training_state_factory=lambda _state, _modules: _State(),
+        )
+
+        result = process._run(model, SimpleNamespace(load_tokenizer=lambda: object()))
+
+        assert result == {"global_executed": True, "method": "dbf"}
+        assert model.weight.item() == 7.0
+
+    def test_setup_failure_cleans_up_initialized_extensions_in_reverse_order(
+        self, monkeypatch, tmp_path
+    ):
+        from onecomp import calibration
+        from onecomp.post_process._global_ptq import gptq_adapter, helpers
+        from onecomp.post_process.global_ptq_distributed import GlobalPTQDistributed
+        from onecomp.post_process.training_extension import TrainingExtension, TrainingOutcome
+
+        events = []
+
+        class _Extension(TrainingExtension):
+            def __init__(self, name, fails=False):
+                self.name = name
+                self.fails = fails
+
+            def setup(self, context):
+                events.append(f"setup:{self.name}")
+                if self.fails:
+                    raise RuntimeError("setup failed")
+
+            def cleanup(self, context, outcome):
+                assert outcome is TrainingOutcome.FAILED
+                events.append(f"cleanup:{self.name}")
+
+        model = nn.Linear(1, 1)
+        model.config = SimpleNamespace(use_cache=True)
+        first = _Extension("first")
+        second = _Extension("second", fails=True)
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("gptq", []))
+        monkeypatch.setattr(
+            calibration,
+            "prepare_calibration_dataset",
+            lambda **_kwargs: {"input_ids": torch.zeros((1, 4), dtype=torch.long)},
+        )
+        monkeypatch.setattr(gptq_adapter, "save_gptq_state", lambda _modules: {})
+        monkeypatch.setattr(
+            gptq_adapter,
+            "setup_gptq_differentiable",
+            lambda _modules, _dev: ({}, [model.weight]),
+        )
+        monkeypatch.setattr(gptq_adapter, "load_gptq_state", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(gptq_adapter, "restore_gptq_original", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        process = GlobalPTQDistributed(
+            w_distill=0.0,
+            w_ntp=1.0,
+            use_gradient_checkpointing=False,
+            bf16=False,
+            output_dir=str(tmp_path),
+            training_extensions=(first, second),
+        )
+
+        with pytest.raises(RuntimeError, match="setup failed"):
+            process._run(model, SimpleNamespace(load_tokenizer=lambda: object()))
+
+        assert events == ["setup:first", "setup:second", "cleanup:second", "cleanup:first"]
 
 
 class _PlainPostProcessModel(nn.Module):
@@ -292,6 +1277,15 @@ class TestGlobalPTQDistributedDataclass:
 
     def test_importable_from_top_level(self):
         from onecomp import GlobalPTQDistributed  # noqa: F401
+
+    def test_fractional_warmup_steps_are_supported(self, tmp_path):
+        from transformers import TrainingArguments
+
+        args = TrainingArguments(
+            output_dir=str(tmp_path),
+            warmup_steps=0.1,
+        )
+        assert args.warmup_steps == pytest.approx(0.1)
 
 
 # ---------------------------------------------------------------------------
