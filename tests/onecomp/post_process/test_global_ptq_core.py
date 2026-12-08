@@ -368,6 +368,25 @@ class _PlainPostProcessModel(nn.Module):
 class TestGlobalPTQSkipMetadata:
     """Regression tests for early-return audit metadata (cf. GlobalPTQDistributed)."""
 
+    def test_training_extension_is_runtime_only_metadata(self):
+        from onecomp.post_process.global_ptq import GlobalPTQ
+        from onecomp.post_process.training_extension import TrainingExtension
+
+        extension = TrainingExtension()
+        process = GlobalPTQ(training_extension=extension)
+
+        assert process.training_extension is extension
+        assert "training_extension" not in process.build_metadata()["config"]
+
+    def test_training_state_factory_is_runtime_only_metadata(self):
+        from onecomp.post_process.global_ptq import GlobalPTQ
+
+        factory = lambda state, module_states: state
+        process = GlobalPTQ(training_state_factory=factory)
+
+        assert process.training_state_factory is factory
+        assert "training_state_factory" not in process.build_metadata()["config"]
+
     def test_not_quantized_skip_records_reason(self):
         from onecomp.post_process.global_ptq import GlobalPTQ
 
@@ -396,10 +415,68 @@ class TestGlobalPTQSkipMetadata:
         assert entry["executed"] is False
         assert entry["reason"] == "unsupported_method_onebit"
 
-    def test_no_params_skip_records_reason(self, monkeypatch):
-        """A supported method with zero trainable params records ``no_params``."""
+    def test_failure_cleans_state_when_snapshot_is_none(self, monkeypatch):
         from onecomp.post_process._global_ptq import core
         from onecomp.post_process.global_ptq import GlobalPTQ
+
+        events = []
+        state = None
+
+        class _State:
+            method = "gptq"
+            module_states = ()
+
+            def snapshot(self):
+                return None
+
+            def rollback(self, state):
+                events.append(("rollback", state))
+
+            def cleanup(self):
+                events.append(("cleanup", None))
+
+        def fail_with_shared_state(*_args, **kwargs):
+            assert kwargs["_quantization_state"] is state
+            raise RuntimeError("training failed")
+
+        monkeypatch.setattr(core, "run_kl_distillation", fail_with_shared_state)
+        model = _PlainPostProcessModel()
+
+        def factory(_state, _modules):
+            nonlocal state
+            assert state is None
+            state = _State()
+            return state
+
+        process = GlobalPTQ(training_state_factory=factory)
+
+        with pytest.raises(RuntimeError, match="training failed"):
+            process._run(model, object())
+
+        assert events == [("rollback", None), ("cleanup", None)]
+
+    def test_no_params_skip_records_reason(self, monkeypatch):
+        """A supported method with zero trainable params records ``no_params``."""
+        from onecomp.post_process._global_ptq import core, gptq_adapter, helpers
+        from onecomp.post_process.global_ptq import GlobalPTQ
+        from onecomp.post_process.training_extension import TrainingExtension, TrainingOutcome
+
+        events = []
+
+        class _Extension(TrainingExtension):
+            def setup(self, context):
+                events.append("setup")
+
+            def snapshot_state(self, context):
+                events.append("snapshot")
+                return "initial"
+
+            def update_parameter_groups(self, context, parameter_groups):
+                events.append("parameter_groups")
+                return parameter_groups
+
+            def cleanup(self, context, outcome):
+                events.append(f"cleanup:{outcome.value}")
 
         # Reach the trainable-parameter check with a supported method but no
         # differentiable parameters, without loading real calibration data or
@@ -409,9 +486,10 @@ class TestGlobalPTQSkipMetadata:
             "detect_quantization_method",
             lambda _model: ("gptq", []),
         )
+        monkeypatch.setattr(helpers, "detect_quantization_method", lambda _model: ("gptq", []))
         monkeypatch.setattr(core, "_prepare_dataloader", lambda *a, **k: [])
         monkeypatch.setattr(
-            core,
+            gptq_adapter,
             "setup_gptq_differentiable",
             lambda _modules, _dev: ({}, []),
         )
@@ -421,9 +499,236 @@ class TestGlobalPTQSkipMetadata:
         fake_model_config = SimpleNamespace(load_model=lambda **_k: nn.Linear(2, 2))
 
         model = _PlainPostProcessModel()
-        GlobalPTQ().run(model, fake_model_config)
+        GlobalPTQ(training_extension=_Extension()).run(model, fake_model_config)
 
         entry = model.config.quantization_config["onecomp_post_processes"][-1]
         assert entry["class"] == "GlobalPTQ"
         assert entry["executed"] is False
         assert entry["reason"] == "no_params"
+        assert events == [
+            "setup",
+            "snapshot",
+            "parameter_groups",
+            f"cleanup:{TrainingOutcome.SKIPPED.value}",
+        ]
+
+
+class TestSingleGPUTrainingExtensionRuntime:
+    def test_best_snapshot_captures_prepared_evaluation_state(self, monkeypatch):
+        from onecomp.post_process._global_ptq import core
+        from onecomp.post_process.training_extension import TrainingExtension
+
+        events = []
+
+        class _Model(nn.Module):
+            def __init__(self, value):
+                super().__init__()
+                self.weight = nn.Parameter(torch.tensor([value]))
+                self.config = SimpleNamespace(use_cache=True)
+
+            def forward(self, input_ids):
+                values = self.weight * torch.ones_like(input_ids, dtype=torch.float32)
+                return torch.stack((values, -values), dim=-1)
+
+        model = _Model(1.0)
+
+        class _State:
+            method = "gptq"
+            module_states = ()
+
+            def setup(self, device, *, ste_k=2.0):
+                return [model.weight], []
+
+            def update_parameter_groups(self, parameter_groups):
+                return parameter_groups
+
+            def snapshot(self):
+                events.append(("snapshot", model.weight.item()))
+                return model.weight.detach().clone()
+
+            def restore_snapshot(self, state):
+                model.weight.data.copy_(state)
+
+            def prepare_evaluation(self, **kwargs):
+                events.append(("state_prepare", model.weight.item()))
+
+            def resume_training(self):
+                events.append(("state_resume", model.weight.item()))
+
+            def commit(self):
+                events.append(("commit", model.weight.item()))
+
+            def rollback(self, state):
+                model.weight.data.copy_(state)
+
+            def cleanup(self):
+                events.append(("cleanup", model.weight.item()))
+
+        class _EvaluationWeights(TrainingExtension):
+            def prepare_evaluation(self, context):
+                self.backup = model.weight.detach().clone()
+                model.weight.data.fill_(7.0)
+                events.append(("extension_prepare", model.weight.item()))
+
+            def resume_training(self, context):
+                model.weight.data.copy_(self.backup)
+                events.append(("extension_resume", model.weight.item()))
+
+        evaluation_count = 0
+
+        def evaluate(*_args, **_kwargs):
+            nonlocal evaluation_count
+            evaluation_count += 1
+            events.append((f"evaluate:{evaluation_count}", model.weight.item()))
+            return 10.0 if evaluation_count == 1 else 5.0
+
+        monkeypatch.setattr(core, "detect_quantization_method", lambda _model: ("gptq", []))
+        monkeypatch.setattr(
+            core,
+            "_prepare_dataloader",
+            lambda *_args, **_kwargs: [torch.ones((1, 2), dtype=torch.long)],
+        )
+        monkeypatch.setattr(core, "eval_kl", evaluate)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+        result = core.run_kl_distillation(
+            model,
+            SimpleNamespace(load_model=lambda **_kwargs: _Model(0.0)),
+            epochs=1,
+            use_gradient_checkpointing=False,
+            training_extensions=(_EvaluationWeights(),),
+            training_state_factory=lambda _state, _modules: _State(),
+        )
+
+        assert result["best_kl"] == 5.0
+        assert model.weight.item() == 7.0
+        final_evaluation_index = events.index(("evaluate:2", 7.0))
+        snapshot_index = events.index(("snapshot", 7.0), final_evaluation_index)
+        resume_index = next(
+            index
+            for index, event in enumerate(events[final_evaluation_index:], final_evaluation_index)
+            if event[0] == "extension_resume"
+        )
+        assert snapshot_index < resume_index
+
+    def test_step_controller_distinguishes_handled_from_completed(self):
+        from onecomp.post_process._global_ptq.extension_runtime import (
+            TrainingExtensionTransaction,
+            build_training_context,
+        )
+        from onecomp.post_process.training_extension import TrainingExtension
+
+        class _SkippedController(TrainingExtension):
+            def controls_optimizer_step(self):
+                return True
+
+            def optimizer_step(self, context, optimizer, closure, parameters, grad_clip):
+                return False
+
+        parameter = nn.Parameter(torch.ones(1))
+        optimizer = torch.optim.SGD([parameter], lr=0.1)
+        context = build_training_context(nn.Linear(1, 1), "synthetic", torch.device("cpu"))
+        transaction = TrainingExtensionTransaction((_SkippedController(),), context)
+        groups = transaction.setup([{"params": [parameter], "lr": 0.1}])
+
+        handled, completed = transaction.optimizer_step(
+            optimizer,
+            lambda: parameter.sum(),
+            groups,
+            grad_clip=1.0,
+        )
+
+        assert handled is True
+        assert completed is False
+
+    def test_callbacks_use_declaration_and_reverse_lifecycle_order(self):
+        from onecomp.post_process._global_ptq.extension_runtime import (
+            TrainingExtensionTransaction,
+            build_training_context,
+        )
+        from onecomp.post_process.training_extension import (
+            TrainingExtension,
+            TrainingOutcome,
+            TrainingPhase,
+        )
+
+        events = []
+
+        class _Extension(TrainingExtension):
+            def __init__(self, name, loss):
+                self.name = name
+                self.loss = loss
+
+            def setup(self, context):
+                events.append(f"setup:{self.name}")
+
+            def snapshot_state(self, context):
+                events.append(f"snapshot:{self.name}")
+                return self.name
+
+            def update_parameter_groups(self, context, parameter_groups):
+                events.append(f"parameters:{self.name}")
+                return parameter_groups
+
+            def on_epoch_start(self, context, epoch, total_epochs):
+                events.append(f"epoch:{self.name}:{epoch}/{total_epochs}")
+
+            def additional_loss(self, context, phase, inputs, student_logits):
+                assert phase is TrainingPhase.TRAIN
+                events.append(f"loss:{self.name}")
+                return student_logits.new_tensor(self.loss)
+
+            def prepare_evaluation(self, context):
+                events.append(f"prepare:{self.name}")
+
+            def resume_training(self, context):
+                events.append(f"resume:{self.name}")
+
+            def restore_state(self, context, state):
+                events.append(f"restore:{state}")
+
+            def cleanup(self, context, outcome):
+                events.append(f"cleanup:{self.name}:{outcome.value}")
+
+        model = nn.Linear(2, 2)
+        context = build_training_context(model, "synthetic", torch.device("cpu"))
+        transaction = TrainingExtensionTransaction(
+            (_Extension("first", 1.0), _Extension("second", 2.0)),
+            context,
+        )
+
+        parameter = nn.Parameter(torch.ones(1))
+        parameter_groups = transaction.setup([{"params": [parameter], "lr": 0.1}])
+        transaction.on_epoch_start(epoch=1, total_epochs=3)
+        additional_loss = transaction.additional_loss(
+            {"input_ids": torch.ones(1, 1, dtype=torch.long)},
+            torch.zeros(1, 1, 2),
+        )
+        prepared = transaction.prepare_evaluation()
+        transaction.resume_training(prepared)
+        transaction.finish(TrainingOutcome.ROLLED_BACK)
+        error = transaction.close()
+
+        assert parameter_groups[0]["params"] == [parameter]
+        assert additional_loss.item() == pytest.approx(3.0)
+        assert error is None
+        assert events == [
+            "setup:first",
+            "snapshot:first",
+            "parameters:first",
+            "setup:second",
+            "snapshot:second",
+            "parameters:second",
+            "epoch:first:1/3",
+            "epoch:second:1/3",
+            "loss:first",
+            "loss:second",
+            "prepare:first",
+            "prepare:second",
+            "resume:second",
+            "resume:first",
+            "restore:second",
+            "restore:first",
+            "cleanup:second:rolled_back",
+            "cleanup:first:rolled_back",
+        ]

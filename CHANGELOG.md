@@ -55,6 +55,26 @@
 
 ## [v1.5.0] 2026-mm-dd
 
+### New Features
+
+- Added public `TrainingExtension` hooks and `training_state_factory` for
+  `GlobalPTQ` and `GlobalPTQDistributed`, with ordered extension composition and
+  public quantization module views.
+- Added `snapshot_evaluation_state()` and `restore_evaluation_state()` hooks to
+  preserve extension-owned inference values alongside single-device best states.
+
+### Bug Fixes
+
+- Restore accepted Global PTQ quantization and extension inference snapshots
+  without overwriting them with stale training values.
+- Unwind distributed evaluation before terminal rollback, and harden partial
+  setup recovery and cleanup without masking the original training error.
+
+### Tests
+
+- Added regression coverage for lifecycle ordering, partial setup failures,
+  terminal distributed rollback, and independent best-evaluation snapshots.
+
 ### Formal agent context compaction
 
 - Added the production `onecomp.compaction` `formal-v1` profile with durable SQLite WAL archives, integrity and provenance checks, stable catalogs, explicit migration from JSONL, bounded exact recovery, and efficient chunk/range reads without duplicating stored bodies.

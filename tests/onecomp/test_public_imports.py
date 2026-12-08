@@ -15,6 +15,19 @@ import pytest
         (".quantizer", ["MDBF"]),
         (".quantized_model_loader", ["StreamingUnsupportedError"]),
         (".post_process", ["GlobalPTQ", "GlobalPTQDistributed", "RouterFineTuning"]),
+        (
+            ".post_process",
+            [
+                "QuantizationModuleState",
+                "QuantizationTrainingState",
+                "QuantizationTrainingStateFactory",
+                "decorate_quantization_training_state",
+                "TrainingContext",
+                "TrainingExtension",
+                "TrainingOutcome",
+                "TrainingPhase",
+            ],
+        ),
         (".utils", ["cleanup_memory", "empty_cache", "get_default_device"]),
     ],
 )

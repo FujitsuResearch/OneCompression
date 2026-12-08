@@ -7,9 +7,10 @@ Author: Keiji Kimura
 
 """
 
+import copy
 import json
 from abc import ABCMeta, abstractmethod
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Optional
 
 import torch.nn as nn
@@ -20,6 +21,31 @@ from ._runtime import (
     append_post_process_metadata,
     prepare_quantized_model_for_post_process,
 )
+
+
+def _serialize_metadata_value(value):
+    """Recursively serialize dataclasses while excluding non-persistent fields."""
+    if is_dataclass(value):
+        return {
+            data_field.name: _serialize_metadata_value(getattr(value, data_field.name))
+            for data_field in fields(value)
+            if data_field.metadata.get("persist", True) is not False
+        }
+    if isinstance(value, tuple) and hasattr(value, "_fields"):
+        return type(value)(*(_serialize_metadata_value(item) for item in value))
+    if isinstance(value, list):
+        return type(value)(_serialize_metadata_value(item) for item in value)
+    if isinstance(value, tuple):
+        return type(value)(_serialize_metadata_value(item) for item in value)
+    if isinstance(value, dict):
+        return type(value)(
+            (
+                _serialize_metadata_value(key),
+                _serialize_metadata_value(item),
+            )
+            for key, item in value.items()
+        )
+    return copy.deepcopy(value)
 
 
 @dataclass
@@ -148,18 +174,20 @@ class PostQuantizationProcess(metaclass=ABCMeta):
         post-processes (and with which hyper-parameters) were applied to a
         saved checkpoint.
 
-        ``asdict(self)`` already yields JSON-serializable primitives for every
-        current post-process (all fields are ``str``/``int``/``float``/``bool``/
-        ``None`` or nested dataclasses/lists/dicts thereof).  The ``json``
-        round-trip with ``default=str`` is a cheap safety net: it normalises
-        tuples to lists and coerces any future non-serializable field to a
+        A dataclass field can opt out by setting ``metadata={"persist": False}``.
+        This supports runtime-only objects without attempting to copy or
+        serialize them. The ``json`` round-trip with ``default=str`` normalises
+        tuples to lists and coerces any remaining non-serializable field to a
         string here, instead of letting ``model.save_pretrained()`` raise after
         the (expensive) post-process has already run.
         """
         process_config = {
-            key: value for key, value in asdict(self).items() if not key.startswith("_")
+            data_field.name: _serialize_metadata_value(getattr(self, data_field.name))
+            for data_field in fields(self)
+            if data_field.name != "name"
+            and not data_field.name.startswith("_")
+            and data_field.metadata.get("persist", True) is not False
         }
-        process_config.pop("name", None)
         return {
             "name": self.name or type(self).__name__,
             "class": type(self).__name__,

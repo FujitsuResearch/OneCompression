@@ -13,29 +13,18 @@ Authors: Yoshiyuki Ishii
 
 """
 
+import math
+import sys
 from logging import getLogger
 
 import torch
 import torch.nn as nn
-from transformers import Trainer
+from transformers import Trainer, TrainerCallback
 
-from .dbf_adapter import (
-    restore_dbf_original,
-    setup_dbf_forwards_only,
-)
-from .gptq_adapter import (
-    restore_gptq_original,
-    setup_gptq_forwards_only,
-    write_back_gptq_params,
-)
+from ..training_extension import TrainingContext, TrainingExtension, TrainingPhase
 from .helpers import get_logits
 from .losses import compute_kl_loss, compute_ntp_loss
-from .mdbf_adapter import (
-    restore_mdbf_original,
-    setup_mdbf_forwards_only,
-    write_back_mdbf_amp,
-    write_back_mdbf_binary,
-)
+from .training_state import _QuantizationTrainingState
 
 logger = getLogger(__name__)
 
@@ -73,6 +62,57 @@ class _KDDataset(torch.utils.data.Dataset):
 # ---------------------------------------------------------------------------
 
 
+class _TrainingExtensionCallback(TrainerCallback):
+    """Forward Trainer lifecycle events to public training extensions."""
+
+    def __init__(
+        self,
+        context: TrainingContext,
+        extensions: tuple[TrainingExtension, ...],
+    ) -> None:
+        self.context = context
+        self.extensions = extensions
+
+    def on_epoch_begin(self, args, state, control, **kwargs):
+        del kwargs
+        epoch = int(state.epoch or 0)
+        total_epochs = max(1, math.ceil(args.num_train_epochs))
+        for extension in self.extensions:
+            extension.on_epoch_start(self.context, epoch, total_epochs)
+        return control
+
+    def on_optimizer_step(self, args, state, control, optimizer=None, **kwargs):
+        del args, state, kwargs
+        if optimizer is None:
+            raise RuntimeError("Trainer did not provide the optimizer callback argument.")
+        for extension in self.extensions:
+            extension.after_optimizer_step(self.context, optimizer)
+        return control
+
+
+def _commit_prepared_evaluation_state(quantization_state, training_context, prepared_extensions):
+    """Commit evaluation, owning the unwind of only still-uncommitted extensions."""
+    pending_extensions = list(prepared_extensions)
+    try:
+        # Resume quantization exactly once, even when it fails partway through.
+        quantization_state.resume_training()
+        while pending_extensions:
+            extension = pending_extensions[-1]
+            extension.commit_evaluation(training_context)
+            pending_extensions.pop()
+    except BaseException:
+        # The failing callback may have changed state before raising. Unwind it
+        # and all remaining callbacks, but never undo a successful commit here.
+        for extension in reversed(pending_extensions):
+            try:
+                extension.resume_training(training_context)
+            except Exception:
+                logger.exception(
+                    "Training extension unwind failed after evaluation commit failure."
+                )
+        raise
+
+
 class _GlobalPTQTrainer(Trainer):
     """KL-distillation trainer for global PTQ.
 
@@ -88,29 +128,32 @@ class _GlobalPTQTrainer(Trainer):
         *,
         teacher_model: nn.Module,
         teacher_device=None,
-        method: str,
-        gptq_modules: list,
-        dbf_modules: list,
-        mdbf_modules: list,
-        original_forwards: dict,
+        quantization_state: _QuantizationTrainingState,
         temperature: float,
         w_distill: float,
         w_ntp: float,
         custom_param_groups: list,
+        training_context: TrainingContext,
+        training_extensions: tuple[TrainingExtension, ...],
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.teacher_model = teacher_model
         self.teacher_device = teacher_device
-        self.method = method
-        self.gptq_modules = gptq_modules
-        self.dbf_modules = dbf_modules
-        self.mdbf_modules = mdbf_modules
-        self.original_forwards = original_forwards
+        self.quantization_state = quantization_state
         self.temperature = temperature
         self.w_distill = w_distill
         self.w_ntp = w_ntp
         self._custom_param_groups = custom_param_groups
+        self.training_context = training_context
+        self.training_extensions = training_extensions
+        if training_extensions:
+            self.add_callback(
+                _TrainingExtensionCallback(
+                    training_context,
+                    training_extensions,
+                )
+            )
 
     # -- log (same as _PreprocessTrainer in train_rotation.py) ---------------
 
@@ -161,6 +204,17 @@ class _GlobalPTQTrainer(Trainer):
         if self.w_ntp > 0:
             loss = loss + self.w_ntp * compute_ntp_loss(logits_s, input_ids)
 
+        if model.training:
+            for extension in self.training_extensions:
+                additional_loss = extension.additional_loss(
+                    self.training_context,
+                    TrainingPhase.TRAIN,
+                    inputs,
+                    logits_s,
+                )
+                if additional_loss is not None:
+                    loss = loss + additional_loss
+
         return (loss, logits_s) if return_outputs else loss
 
     # -- prediction_step (ensure eval_loss is computed) ----------------------
@@ -172,38 +226,120 @@ class _GlobalPTQTrainer(Trainer):
             loss = self.compute_loss(model, inputs)
         return (loss.detach(), None, None)
 
+    def evaluate_before_training(self, eval_dataset=None):
+        """Evaluate without initializing the Trainer accelerator backend."""
+        dataset = eval_dataset if eval_dataset is not None else self.eval_dataset
+        dataloader = torch.utils.data.DataLoader(
+            dataset,
+            batch_size=self.args.eval_batch_size,
+            collate_fn=self.data_collator,
+        )
+        prepared_extensions = self._prepare_evaluation_state()
+        was_training = self.model.training
+        self.model.eval()
+        total_loss = 0.0
+        total_samples = 0
+        try:
+            for inputs in dataloader:
+                inputs = {
+                    key: (
+                        value.to(self.training_context.device)
+                        if isinstance(value, torch.Tensor)
+                        else value
+                    )
+                    for key, value in inputs.items()
+                }
+                batch_size = inputs["input_ids"].shape[0]
+                with torch.no_grad():
+                    loss = self.compute_loss(self.model, inputs)
+                total_loss += loss.detach().float().item() * batch_size
+                total_samples += batch_size
+        finally:
+            self._resume_training_state(prepared_extensions)
+            self.model.train(was_training)
+
+        if total_samples == 0:
+            raise ValueError("Evaluation dataset is empty.")
+        return {"eval_loss": total_loss / total_samples}
+
     # -- evaluate (write-back / forward-restore cycle) -----------------------
+
+    def _prepare_evaluation_state(self):
+        prepared_extensions = []
+        quantization_prepare_attempted = False
+        try:
+            for extension in self.training_extensions:
+                prepared_extensions.append(extension)
+                extension.prepare_evaluation(self.training_context)
+            quantization_prepare_attempted = True
+            self.quantization_state.prepare_evaluation(materialize_dbf=True)
+        except BaseException:
+            # A failing prepare may already have mutated state. Resume only
+            # attempted participants, preserving the original prepare error.
+            if quantization_prepare_attempted:
+                try:
+                    self.quantization_state.resume_training()
+                except BaseException:
+                    logger.exception("Quantization evaluation prepare unwind failed.")
+            for extension in reversed(prepared_extensions):
+                try:
+                    extension.resume_training(self.training_context)
+                except BaseException:
+                    logger.exception("Training extension evaluation prepare unwind failed.")
+            raise
+        return prepared_extensions
+
+    def _resume_training_state(self, prepared_extensions):
+        """Unwind evaluation once, attempting every callback without masking errors."""
+        active_error = sys.exc_info()[1]
+        first_error = None
+        try:
+            self.quantization_state.resume_training()
+        except Exception as error:
+            logger.exception("Quantization evaluation unwind failed.")
+            first_error = error
+        for extension in reversed(prepared_extensions):
+            try:
+                extension.resume_training(self.training_context)
+            except Exception as error:
+                logger.exception("Training extension evaluation unwind failed.")
+                if first_error is None:
+                    first_error = error
+        if active_error is None and first_error is not None:
+            raise first_error
+
+    def _commit_evaluation_state(self, prepared_extensions):
+        """Commit accepted state, unwinding uncommitted extensions on failure."""
+        _commit_prepared_evaluation_state(
+            self.quantization_state,
+            self.training_context,
+            prepared_extensions,
+        )
 
     def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
         """Write-back quantization params before eval, restore after."""
-        if self.method == "gptq":
-            write_back_gptq_params(self.gptq_modules)
-            restore_gptq_original(self.gptq_modules, self.original_forwards)
-        elif self.method == "dbf":
-            restore_dbf_original(self.dbf_modules, self.original_forwards)
-        elif self.method == "mdbf":
-            write_back_mdbf_amp(self.mdbf_modules)
-            write_back_mdbf_binary(self.mdbf_modules)
-            restore_mdbf_original(
-                self.mdbf_modules,
-                self.original_forwards,
-                cleanup=False,
-            )
+        result, prepared_extensions = self.evaluate_with_prepared_state(
+            eval_dataset,
+            ignore_keys,
+            metric_key_prefix,
+        )
+
+        self._resume_training_state(prepared_extensions)
+        return result
+
+    def evaluate_with_prepared_state(
+        self,
+        eval_dataset=None,
+        ignore_keys=None,
+        metric_key_prefix="eval",
+    ):
+        """Evaluate and leave accepted extension weights materialized."""
+        prepared_extensions = self._prepare_evaluation_state()
 
         try:
             result = super().evaluate(eval_dataset, ignore_keys, metric_key_prefix)
-        finally:
-            if self.method == "gptq":
-                setup_gptq_forwards_only(
-                    self.gptq_modules,
-                    self.original_forwards,
-                )
-            elif self.method == "dbf":
-                setup_dbf_forwards_only(
-                    self.dbf_modules,
-                    self.original_forwards,
-                )
-            elif self.method == "mdbf":
-                setup_mdbf_forwards_only(self.mdbf_modules, self.original_forwards)
+        except BaseException:
+            self._resume_training_state(prepared_extensions)
+            raise
 
-        return result
+        return result, prepared_extensions

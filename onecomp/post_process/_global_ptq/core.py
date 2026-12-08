@@ -17,21 +17,16 @@ from typing import Dict, List, Optional
 import torch
 import torch.nn as nn
 
-from .dbf_adapter import (
-    load_dbf_state,
-    restore_dbf_original,
-    save_dbf_state,
-    setup_dbf_differentiable,
-    setup_dbf_forwards_only,
-    write_back_dbf_scaling,
+from ..quantization_training_state import (
+    QuantizationTrainingState,
+    QuantizationTrainingStateFactory,
+    decorate_quantization_training_state,
 )
-from .gptq_adapter import (
-    load_gptq_state,
-    restore_gptq_original,
-    save_gptq_state,
-    setup_gptq_differentiable,
-    setup_gptq_forwards_only,
-    write_back_gptq_params,
+from ..training_extension import TrainingExtension, TrainingOutcome
+from .extension_runtime import (
+    TrainingExtensionTransaction,
+    build_training_context,
+    manage_extension_transactions,
 )
 from .helpers import (
     detect_quantization_method,
@@ -41,15 +36,7 @@ from .helpers import (
     remove_input_require_grads,
 )
 from .losses import compute_kl_loss
-from .mdbf_adapter import (
-    load_mdbf_state,
-    restore_mdbf_original,
-    save_mdbf_state,
-    setup_mdbf_differentiable,
-    setup_mdbf_forwards_only,
-    write_back_mdbf_amp,
-    write_back_mdbf_binary,
-)
+from .training_state import _QuantizationTrainingState
 
 logger = getLogger(__name__)
 
@@ -173,6 +160,7 @@ def _get_teacher_logits(
 # ---------------------------------------------------------------------------
 
 
+@manage_extension_transactions
 def run_kl_distillation(
     quantized_model: nn.Module,
     model_config,
@@ -194,6 +182,10 @@ def run_kl_distillation(
     early_stopping_patience: int = 0,
     use_mixed_precision: bool = False,
     grad_accum_steps: int = 1,
+    training_extensions: tuple[TrainingExtension, ...] = (),
+    training_state_factory: Optional[QuantizationTrainingStateFactory] = None,
+    _extension_transactions: Optional[list[TrainingExtensionTransaction]] = None,
+    _quantization_state: Optional[QuantizationTrainingState] = None,
 ) -> Dict:
     """Run KL-distillation global PTQ on a GPTQ, DBF, or MDBF model.
 
@@ -253,59 +245,80 @@ def run_kl_distillation(
     quantized_model.to(dev)
     _, detected_modules = detect_quantization_method(quantized_model)
 
-    gptq_modules: list = []
-    dbf_modules: list = []
-    mdbf_modules: list = []
-    original_forwards: Dict[str, object] = {}
-    param_groups: list = []
+    quantization_state = _quantization_state
+    if quantization_state is None:
+        quantization_state = _QuantizationTrainingState(
+            method,
+            detected_modules,
+            {},
+            optimize_binary=optimize_binary,
+        )
+        quantization_state = decorate_quantization_training_state(
+            quantization_state,
+            training_state_factory,
+        )
+    scaling_params, binary_params = quantization_state.setup(dev, ste_k=mdbf_ste_k)
 
     if method == "gptq":
-        gptq_modules = detected_modules
-        original_forwards, scaling_params = setup_gptq_differentiable(
-            gptq_modules,
-            dev,
-        )
         param_groups = [{"params": scaling_params, "lr": gptq_lr}]
 
         logger.info("Trainable: %d scales/zeros", len(scaling_params))
 
     elif method == "dbf":
-        dbf_modules = detected_modules
-        original_forwards, scaling_params = setup_dbf_differentiable(
-            dbf_modules,
-        )
         param_groups = [{"params": list(scaling_params), "lr": dbf_lr}]
 
         logger.info("Trainable: %d scaling", len(scaling_params))
 
     elif method == "mdbf":
-        mdbf_modules = detected_modules
-        original_forwards, scaling_params, binary_params = setup_mdbf_differentiable(
-            mdbf_modules, optimize_binary=optimize_binary, ste_k=mdbf_ste_k
-        )
         all_mdbf_params = list(scaling_params) + list(binary_params)
         param_groups = [{"params": all_mdbf_params, "lr": dbf_lr}]
         logger.info(
             "Trainable: %d amplitudes%s across %d MDBF modules",
             len(scaling_params),
             f", {len(binary_params)} binary" if binary_params else "",
-            len(mdbf_modules),
+            len(detected_modules),
         )
+
+    param_groups = quantization_state.update_parameter_groups(param_groups)
+
+    training_context = build_training_context(
+        quantized_model,
+        method,
+        dev,
+        sample_batches=tuple({"input_ids": input_ids} for input_ids in dataloader),
+    )
+    extension_transaction = TrainingExtensionTransaction(
+        training_extensions,
+        training_context,
+    )
+    if _extension_transactions is not None:
+        _extension_transactions.append(extension_transaction)
+    try:
+        param_groups = extension_transaction.setup(param_groups)
+    except Exception:
+        extension_transaction.close()
+        raise
+    if (
+        any(extension.controls_optimizer_step() for extension in training_extensions)
+        and grad_accum_steps != 1
+    ):
+        raise ValueError("Optimizer step controllers require grad_accum_steps=1.")
 
     total_trainable = sum(len(pg["params"]) for pg in param_groups)
     if total_trainable == 0:
         logger.warning("No trainable parameters — skipping.")
-        if method == "gptq":
-            restore_gptq_original(gptq_modules, original_forwards)
-        elif method == "dbf":
-            restore_dbf_original(dbf_modules, original_forwards, cleanup=True)
-        elif method == "mdbf":
-            restore_mdbf_original(mdbf_modules, original_forwards, cleanup=True)
+        extension_transaction.finish(TrainingOutcome.SKIPPED)
+        extension_error = extension_transaction.close()
+        quantization_state.cleanup()
         quantized_model.cpu()
         del teacher_model
         gc.collect()
         torch.cuda.empty_cache()
+        if extension_error is not None:
+            raise extension_error
         return {"global_executed": False, "reason": "no_params"}
+
+    extension_transaction.bind_reference_model(teacher_model)
 
     # ------------------------------------------------------------------
     # 5. Optimizer and LR scheduler
@@ -357,31 +370,31 @@ def run_kl_distillation(
     # ------------------------------------------------------------------
     # 6. Initial state (for rollback)
     # ------------------------------------------------------------------
-    if method == "gptq":
-        initial_state = save_gptq_state(gptq_modules)
-        restore_gptq_original(gptq_modules, original_forwards)
-    elif method == "dbf":
-        initial_state = save_dbf_state(dbf_modules)
-        restore_dbf_original(dbf_modules, original_forwards)
-    else:
-        initial_state = save_mdbf_state(mdbf_modules)
-        restore_mdbf_original(mdbf_modules, original_forwards)
+    initial_state = quantization_state.snapshot()
+    prepared_extensions = extension_transaction.prepare_evaluation()
+    quantization_state.prepare_evaluation(materialize_dbf=True)
 
-    initial_kl = eval_kl(quantized_model, teacher_model, dataloader, dev, temperature, teacher_dev)
-    logger.info("Initial KL = %.6f", initial_kl)
-
-    if method == "gptq":
-        setup_gptq_forwards_only(gptq_modules, original_forwards)
-    elif method == "dbf":
-        setup_dbf_forwards_only(dbf_modules, original_forwards)
-    else:
-        setup_mdbf_forwards_only(mdbf_modules, original_forwards)
+    try:
+        initial_kl = eval_kl(
+            quantized_model,
+            teacher_model,
+            dataloader,
+            dev,
+            temperature,
+            teacher_dev,
+        )
+        logger.info("Initial KL = %.6f", initial_kl)
+    finally:
+        quantization_state.resume_training()
+        extension_transaction.resume_training(prepared_extensions)
 
     # ------------------------------------------------------------------
     # 7. Training loop
     # ------------------------------------------------------------------
     best_kl = initial_kl
     best_state = None
+    best_extension_state = []
+    has_best_state = False
     eval_interval = max(1, eval_interval)
     patience_counter = 0
     stopped_early = False
@@ -389,6 +402,7 @@ def run_kl_distillation(
 
     try:
         for epoch in range(epochs):
+            extension_transaction.on_epoch_start(epoch, epochs)
             quantized_model.train()
             epoch_kl, epoch_loss = 0.0, 0.0
             n_batches = 0
@@ -402,12 +416,27 @@ def run_kl_distillation(
                 if batch_idx % grad_accum_steps == 0:
                     optimizer.zero_grad()
 
-                with amp_ctx:
-                    logits_s = get_logits(quantized_model(input_ids))
-                    with torch.no_grad():
-                        logits_t = _get_teacher_logits(teacher_model, input_ids, teacher_dev, dev)
+                def forward_loss() -> torch.Tensor:
+                    with amp_ctx:
+                        logits_s = get_logits(quantized_model(input_ids))
+                        with torch.no_grad():
+                            logits_t = _get_teacher_logits(
+                                teacher_model,
+                                input_ids,
+                                teacher_dev,
+                                dev,
+                            )
 
-                loss = compute_kl_loss(logits_t, logits_s, temperature)
+                    current_loss = compute_kl_loss(logits_t, logits_s, temperature)
+                    additional_loss = extension_transaction.additional_loss(
+                        {"input_ids": input_ids},
+                        logits_s,
+                    )
+                    if additional_loss is not None:
+                        current_loss = current_loss + additional_loss
+                    return current_loss
+
+                loss = forward_loss()
 
                 if torch.isnan(loss) or torch.isinf(loss):
                     optimizer.zero_grad()
@@ -420,9 +449,25 @@ def run_kl_distillation(
                         optimizer.zero_grad()
                         continue
 
-                    clip_and_step(optimizer, param_groups, grad_clip)
+                    def optimizer_closure() -> torch.Tensor:
+                        second_loss = forward_loss()
+                        if not (torch.isnan(second_loss) or torch.isinf(second_loss)):
+                            second_loss.backward()
+                        return second_loss
 
-                    if scheduler is not None:
+                    handled, step_completed = extension_transaction.optimizer_step(
+                        optimizer,
+                        optimizer_closure,
+                        param_groups,
+                        grad_clip,
+                    )
+                    if not handled:
+                        clip_and_step(optimizer, param_groups, grad_clip)
+                        step_completed = True
+                    if step_completed:
+                        extension_transaction.after_optimizer_step(optimizer)
+
+                    if scheduler is not None and step_completed:
                         scheduler.step()
 
                 epoch_kl += loss.item()
@@ -434,40 +479,26 @@ def run_kl_distillation(
             # Periodic evaluation
             do_eval = ((epoch + 1) % eval_interval == 0) or (epoch == epochs - 1)
             if do_eval:
-                if method == "gptq":
-                    write_back_gptq_params(gptq_modules)
-                    restore_gptq_original(gptq_modules, original_forwards)
-                elif method == "dbf":
-                    write_back_dbf_scaling(dbf_modules)
-                    restore_dbf_original(dbf_modules, original_forwards)
-                else:
-                    write_back_mdbf_amp(mdbf_modules)
-                    if optimize_binary:
-                        write_back_mdbf_binary(mdbf_modules)
-                    restore_mdbf_original(mdbf_modules, original_forwards)
+                prepared_extensions = extension_transaction.prepare_evaluation()
+                quantization_state.prepare_evaluation(materialize_dbf=True)
 
-                current_kl = eval_kl(
-                    quantized_model, teacher_model, dataloader, dev, temperature, teacher_dev
-                )
+                try:
+                    current_kl = eval_kl(
+                        quantized_model, teacher_model, dataloader, dev, temperature, teacher_dev
+                    )
+                    if current_kl < best_kl:
+                        best_state = quantization_state.snapshot()
+                        best_extension_state = extension_transaction.snapshot_evaluation_state()
+                        has_best_state = True
+                finally:
+                    quantization_state.resume_training()
+                    extension_transaction.resume_training(prepared_extensions)
 
                 if current_kl < best_kl:
                     best_kl = current_kl
                     patience_counter = 0
-                    if method == "gptq":
-                        best_state = save_gptq_state(gptq_modules)
-                    elif method == "dbf":
-                        best_state = save_dbf_state(dbf_modules)
-                    else:
-                        best_state = save_mdbf_state(mdbf_modules)
                 else:
                     patience_counter += 1
-
-                if method == "gptq":
-                    setup_gptq_forwards_only(gptq_modules, original_forwards)
-                elif method == "dbf":
-                    setup_dbf_forwards_only(dbf_modules, original_forwards)
-                else:
-                    setup_mdbf_forwards_only(mdbf_modules, original_forwards)
 
                 logger.info(
                     "Epoch %d/%d: train_KL=%.6f | eval_KL=%.6f (best=%.6f)",
@@ -496,39 +527,27 @@ def run_kl_distillation(
     # ------------------------------------------------------------------
     # 8. Finalize
     # ------------------------------------------------------------------
-    if best_state is not None and best_kl < initial_kl:
-        if method == "gptq":
-            load_gptq_state(gptq_modules, best_state)
-        elif method == "dbf":
-            load_dbf_state(dbf_modules, best_state)
-        else:
-            load_mdbf_state(mdbf_modules, best_state)
+    if has_best_state and best_kl < initial_kl:
+        quantization_state.restore_snapshot(best_state)
+        extension_transaction.restore_evaluation_state(best_extension_state)
+        extension_transaction.commit_evaluation()
         logger.info("Loaded best state (KL=%.6f)", best_kl)
+        training_outcome = TrainingOutcome.COMMITTED
     elif best_kl >= initial_kl:
         logger.info("No improvement — rolling back to initial state.")
-        if method == "gptq":
-            load_gptq_state(gptq_modules, initial_state)
-        elif method == "dbf":
-            load_dbf_state(dbf_modules, initial_state)
-        else:
-            load_mdbf_state(mdbf_modules, initial_state)
+        quantization_state.rollback(initial_state)
         best_kl = initial_kl
+        training_outcome = TrainingOutcome.ROLLED_BACK
     else:
-        if method == "gptq":
-            write_back_gptq_params(gptq_modules)
-        elif method == "dbf":
-            write_back_dbf_scaling(dbf_modules)
-        else:
-            write_back_mdbf_amp(mdbf_modules)
-            if optimize_binary:
-                write_back_mdbf_binary(mdbf_modules)
+        quantization_state.commit()
+        training_outcome = TrainingOutcome.COMMITTED
 
-    if method == "gptq":
-        restore_gptq_original(gptq_modules, original_forwards, cleanup=True)
-    elif method == "dbf":
-        restore_dbf_original(dbf_modules, original_forwards, cleanup=True)
-    else:
-        restore_mdbf_original(mdbf_modules, original_forwards, cleanup=True)
+    quantization_state.cleanup()
+
+    extension_transaction.finish(training_outcome)
+    extension_error = extension_transaction.close()
+    if extension_error is not None:
+        raise extension_error
 
     # Final evaluation
     quantized_model.eval()
@@ -543,7 +562,6 @@ def run_kl_distillation(
     quantized_model.cpu()
     for param in quantized_model.parameters():
         param.requires_grad = False
-
     improvement = ((initial_kl - final_kl) / max(initial_kl, 1e-10)) * 100.0
     logger.info("KL: %.6f -> %.6f (%.2f%%)", initial_kl, final_kl, improvement)
 
