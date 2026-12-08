@@ -17,9 +17,9 @@ from onecomp.compaction.adapters.openhands import (
     OpenHandsArcListTool,
     OpenHandsArcRecallAction,
     OpenHandsArcRecallTool,
-    _bounded_command,
     _openhands_source_key,
 )
+from onecomp.compaction.formal import bounded_command
 
 
 def _message_event(role: str, text: str) -> MessageEvent:
@@ -99,7 +99,7 @@ def test_openhands_index_is_newest_first_and_uses_stable_sequence_cursor():
 @pytest.mark.parametrize("value", ["bad\ud800", "x" * 16_384 + "\ud800"])
 def test_openhands_identity_material_rejects_malformed_unicode(value):
     with pytest.raises(ValueError, match="valid Unicode"):
-        _bounded_command(value)
+        bounded_command(value)
     with pytest.raises(ValueError, match="valid Unicode"):
         _openhands_source_key(value)
 
@@ -128,3 +128,21 @@ def test_openhands_rechecks_the_final_condensation_with_the_sdk_counter(monkeypa
             object(),
         )
     condenser.close()
+
+
+def test_rebuilt_condensers_share_one_runtime_until_the_last_closes():
+    # OpenHands rebuilds the condenser when it resumes or forks a conversation.
+    first = OpenHandsArcCondenser(runtime_id="shared-runtime")
+    second = OpenHandsArcCondenser(runtime_id="shared-runtime")
+    assert second.engine is first.engine
+    # Construction opens nothing (OpenHands builds throwaway copies); using an
+    # incompatible condenser must not silently replace the in-memory archive.
+    changed = OpenHandsArcCondenser(runtime_id="shared-runtime", result_max_chars=1)
+    with pytest.raises(ValueError, match="in-memory archive with a different configuration"):
+        changed.engine
+    first.close()
+    assert openhands_adapter._get_runtime("shared-runtime") is second
+    record = second.engine.record_observation(command="cmd", content="still open")
+    assert second.engine.archive.get(record.obs_id).full_content == "still open"
+    second.close()
+    assert openhands_adapter._get_runtime("shared-runtime") is None

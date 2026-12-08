@@ -7,13 +7,12 @@ Copyright 2025-2026 Fujitsu Ltd.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Mapping
 
 from ...compaction import CompactionRunner
+from ...compaction.stdio import write_text_atomically
 
 REPORT_SCHEMA = "onecomp-compaction-run-v1"
 _MAX_REPORT_ROWS = 100_000
@@ -170,35 +169,8 @@ def save_run_report(report: Mapping[str, Any], path: str | Path) -> Path:
     """Validate and atomically save a private deterministic UTF-8 report."""
     normalized = validate_run_report(report)
     destination = Path(path).expanduser().resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(normalized, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.",
-        suffix=".tmp",
-        dir=destination.parent,
-    )
-    temporary = Path(temporary_name)
-    try:
-        os.chmod(temporary, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = -1
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, destination)
-        try:
-            directory_fd = os.open(destination.parent, os.O_RDONLY)
-        except OSError:
-            directory_fd = -1
-        if directory_fd >= 0:
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
+    write_text_atomically(destination, payload, private=True)
     return destination
 
 
@@ -242,14 +214,16 @@ def validate_run_report(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("run report config.profile must match profile")
     for name in (
         "keep_recent",
-        "result_max_chars",
         "summary_max_chars",
-        "recalls_per_step",
         "max_archive_bytes",
         "completion_reserve",
         "serialization_margin",
     ):
         _require_integer(f"config.{name}", config.get(name), minimum=0)
+    if config.get("result_max_chars") is not None:  # None: inline unless citing is shorter
+        _require_integer("config.result_max_chars", config.get("result_max_chars"), minimum=0)
+    if config.get("recalls_per_step") is not None:  # None: no per-response bound
+        _require_integer("config.recalls_per_step", config.get("recalls_per_step"), minimum=0)
     _require_integer("config.max_recall_units", config.get("max_recall_units"), minimum=1)
     if not isinstance(config.get("verify_archive_reads"), bool):
         raise ValueError("run report config.verify_archive_reads must be a boolean")
@@ -466,7 +440,7 @@ def _metrics(observations: list[dict[str, Any]], events: list[dict[str, Any]]) -
 
 
 def _safe_config(runner: CompactionRunner) -> dict[str, Any]:
-    config = runner.config.to_dict()
+    config = {**runner.config.to_dict(), "summary_max_chars": runner.config.summary_limit}
     return {
         key: config[key]
         for key in (

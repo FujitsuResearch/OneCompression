@@ -1,8 +1,9 @@
 # Context compaction benchmark
 
-This benchmark is deterministic, data-free, and CPU-only. It creates an agent
-trajectory containing large build logs, repeated outputs, Unicode text, and
-verification needles. It then measures the production `formal-v1` profile at
+This benchmark is CPU-only. By default it is deterministic and data-free: it
+creates an agent trajectory containing large build logs, repeated outputs, Unicode
+text, and verification needles; `--corpus` measures real tool output instead (see
+[Real corpora](#real-corpora)). It then measures the production `formal-v1` profile at
 the same boundaries used by a host integration:
 
 - occurrence-addressed commit and retry behavior,
@@ -31,6 +32,29 @@ observation larger than the provider envelope compactable. Set it to a positive
 number when measuring a host policy that preserves recent turns verbatim; the
 context limit must then fit those turns. Compare only reports with identical
 corpus parameters and OneComp versions.
+
+## Real corpora
+
+`--corpus PATH` replaces the generated trajectory with real tool output: each
+file with visible text under `PATH` (or `PATH` itself) becomes one observation, verbatim,
+in path order, and each needle is a real line of its file. The same metrics are
+reported, and the result records the file list and a SHA-256 of the corpus so
+runs can be compared. For example, with the 2k-line samples of the public
+[LogHub](https://github.com/logpai/loghub) system logs:
+
+```bash
+mkdir loghub
+for s in Apache HDFS Linux OpenSSH Spark Zookeeper Hadoop BGL; do
+  curl -sfo "loghub/${s}_2k.log" \
+    "https://raw.githubusercontent.com/logpai/loghub/master/$s/${s}_2k.log"
+done
+python benchmark/compaction/run_benchmark.py \
+  --output-dir results/compaction/loghub --corpus loghub
+```
+
+On those eight files (2,079,045 characters) the compacted request was 6,392
+characters, every body and every needle was recovered exactly, and compaction
+with dispatch took about 10 ms on a laptop CPU.
 
 For a scale-oriented CPU run that stresses linear summary construction,
 partial recall, and catalog/search growth:

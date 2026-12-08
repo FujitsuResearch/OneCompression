@@ -11,7 +11,6 @@ Author: Yuma Ichikawa
 """
 
 import errno
-import fcntl
 import os
 import threading
 from pathlib import Path
@@ -19,6 +18,29 @@ from typing import Dict, Optional
 
 from ..compaction import ArcEngine, CompactionRunner
 
+if os.name == "nt":
+    import msvcrt
+
+    def _try_lock(descriptor: int) -> None:
+        # Byte 0 is locked even when the file is empty; the region may lie
+        # beyond end of file on Windows.
+        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+
+    def _unlock(descriptor: int) -> None:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _try_lock(descriptor: int) -> None:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(descriptor: int) -> None:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
+_LOCK_HELD_ERRNOS = {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
 _ACTIVE_ARCHIVE_LOCK = threading.RLock()
 _ACTIVE_ARCHIVES: Dict[str, "ArchiveLease"] = {}
 
@@ -39,7 +61,7 @@ class ArchiveLease:
             if _ACTIVE_ARCHIVES.get(self.path) is self:
                 del _ACTIVE_ARCHIVES[self.path]
             try:
-                fcntl.flock(self._descriptor, fcntl.LOCK_UN)
+                _unlock(self._descriptor)
             finally:
                 os.close(self._descriptor)
             self._released = True
@@ -69,28 +91,41 @@ class ManagedArcEngine(_LeasedArchiveMixin, ArcEngine):
     """Compatibility engine that releases its archive lease on close."""
 
 
+def _archive_key(path: str) -> str:
+    # Spellings of one file (relative, trailing dot on Windows, case) share
+    # one registry entry and one lock file.
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def archive_lock_path(path: str) -> Path:
+    """Return the lock file kept beside an archive a session has reserved."""
+    return Path(_archive_key(path) + ".onecomp.lock")
+
+
 def reserve_archive(path: Optional[str]) -> Optional[ArchiveLease]:
     """Reserve ``path`` for one active MCP session across local processes."""
     if path is None:
         return None
+    path = _archive_key(path)
     with _ACTIVE_ARCHIVE_LOCK:
         if path in _ACTIVE_ARCHIVES:
             raise ValueError(
                 "wal_path is already active in another compaction session; "
                 "close that session before resuming it"
             )
-        lock_path = Path(path + ".onecomp.lock")
+        lock_path = archive_lock_path(path)
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         flags = os.O_CREAT | os.O_RDWR
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         descriptor = os.open(lock_path, flags, 0o600)
         try:
-            os.fchmod(descriptor, 0o600)
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if hasattr(os, "fchmod"):
+                os.fchmod(descriptor, 0o600)
+            _try_lock(descriptor)
         except OSError as exc:
             os.close(descriptor)
-            if exc.errno in {errno.EACCES, errno.EAGAIN}:
+            if exc.errno in _LOCK_HELD_ERRNOS:
                 raise ValueError(
                     "wal_path is already active in another compaction process; "
                     "close that session before resuming it"

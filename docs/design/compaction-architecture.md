@@ -59,7 +59,12 @@ and backfilled on first range access; damaged acceleration metadata is rebuilt
 only after canonical verification. Default character chunks derive spans
 arithmetically; custom counters cache body-free spans. Recall telemetry updates
 are buffered and flushed transactionally, avoiding one fsync per chunk without
-weakening the body commit guarantee.
+weakening the body commit guarantee. The counters live in their own table keyed
+by sequence: SQLite rewrites a whole record, overflow pages included, when one
+of its integers changes width, so counters kept beside a body would copy the
+body into the WAL on every flush. Archives written before this table existed
+carry their counts over on their first writable open and keep serving them
+read-only. Export and verification read one body per query.
 
 Hook recovery commands open committed archives in SQLite read-only mode. This
 keeps exact recall available inside agent sandboxes that cannot chmod, migrate,
@@ -67,7 +72,14 @@ or write telemetry in the hook-owned cache. Writable library and host-runner
 paths retain batched recall telemetry and transparent sparse-index backfill.
 
 Summary-cap accounting tracks lengths as integers and assembles only the final
-candidate, making it linear in trajectory size. Formal token enforcement uses
+candidate, making it linear in trajectory size. A budget search builds the
+summary entries once and renders each candidate cap from them. An old result
+is cited when its citation is shorter than the result would be inline (or, with
+an integer `result_max_chars`, when it is longer than that). A citation is
+built from the metadata and the preview windows it shows, read by `read_ranges`
+in one verified pass that shares the lookup, the metadata check and the blob
+handle, and only a body no longer than its citation is read whole, so neither
+a search nor a single compaction loads the bodies it cites. Formal token enforcement uses
 the host's authoritative counter over sanitized provider messages and fails
 closed when the immutable prefix plus live tail cannot fit.
 

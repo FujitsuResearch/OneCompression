@@ -9,7 +9,11 @@ class FormalArcError(Exception):
 
 
 class ArchiveCapacityExceeded(FormalArcError):
-    """The declared fixed-width occurrence namespace is exhausted."""
+    """The archive cannot take another occurrence.
+
+    Either its declared fixed-width occurrence namespace is exhausted, or the
+    new body would exceed its ``max_archive_bytes`` quota.
+    """
 
 
 class ArchiveConfigurationMismatch(FormalArcError):
@@ -18,6 +22,14 @@ class ArchiveConfigurationMismatch(FormalArcError):
 
 class ArchiveIntegrityError(FormalArcError):
     """Persisted content or metadata failed an integrity check."""
+
+
+class ArchiveBusy(FormalArcError):
+    """Other processes kept the archive locked or changing past the timeout.
+
+    The condition is transient: retrying later can succeed, unlike a
+    configuration mismatch or an integrity failure.
+    """
 
 
 class SourceOccurrenceConflict(FormalArcError):

@@ -21,6 +21,19 @@ Three operators are provided, from lossiest to most recoverable:
     observation cited once stays recall-able for the remainder of the
     trajectory.
 
+Prior summaries
+---------------
+
+A summary carries a JSON-safe ``_arc_summary`` manifest authenticated with a
+secret key, so it survives a JSON round trip (for example through MCP) without
+letting a client forge trusted summary text.  The key is private to this
+process unless the caller passes ``summary_key`` (see
+:attr:`~onecomp.compaction.config.CompactionConfig.summary_key_path`), which
+lets a later process trust the summaries of an archive it reopens.  A summary
+that arrives as plain text, or under another key, is not trusted: its handles
+that exist in the archive are cited again from the archive itself and its
+remaining text is kept only as a bounded user excerpt.
+
 Message-buffer convention
 -------------------------
 
@@ -48,7 +61,10 @@ import hmac
 import html
 import json
 import re
-from typing import Any, Mapping, Optional
+import secrets
+import weakref
+from functools import partial
+from typing import Any, Callable, Mapping, Optional
 
 from .adapters.messages import (
     message_fragments,
@@ -57,8 +73,15 @@ from .adapters.messages import (
     protected_prefix_count,
     recent_turn_start,
 )
+from .formal.ids import MAX_HANDLE_HEX_CHARS, MIN_HANDLE_HEX_CHARS, is_observation_handle
+from .formal.protocol import CITATION_RECOVERY_TEXT
 from .formal.protocol import format_citation as format_formal_citation
-from .protocol import format_citation
+from .protocol import (
+    DEFAULT_ACTION_REGEX,
+    DEFAULT_OBSERVATION_REGEX,
+    format_citation,
+    normalise_cmd_signature,
+)
 from .store import ObsStore
 
 THOUGHT_MAX_CHARS = 300
@@ -66,42 +89,84 @@ CMD_MAX_CHARS = 150
 RESULT_MAX_CHARS = 500
 USER_MAX_CHARS = 1000
 
-#: Default regex extracting the action body from an assistant message.
-DEFAULT_ACTION_REGEX = r"```bash\s*\n(.*?)\n```"
-#: Default regex extracting the observation body from a user message.
-DEFAULT_OBSERVATION_REGEX = r"<output>\s*(.*?)\s*</output>"
-
 SUMMARY_HEADER = "The following is a summary of your previous actions (long observations omitted):"
 
 # Separator placed between summary parts; counted against the budget so
 # the cap reflects the real assembled size.
 _SUMMARY_SEP = "\n\n---\n\n"
 
-# Hard ceiling on the number of obs_ids listed in a single collapsed
-# id-only line.  Keeps the collapsed fallback bounded even on very long
-# trajectories that accumulate thousands of observations.
-_MAX_COLLAPSED_IDS = 256
-
-# Appended to the summary header when one or more entries were collapsed
-# to id-only references, so the model knows a bare ``§<id>`` is
-# recall-able.
+# Appended to the summary header when older entries were reduced to their
+# handle and command, so the model knows such a line is recall-able.
 _ELISION_NOTE = (
     "Older observations are elided to keep this summary within the context "
-    "budget and reduced to bare `\u00a7<id>` handles. Listed handles remain "
-    "recall-able; bodies remain lossless in the ARC store."
+    "budget and reduced to their `\u00a7<id>` handle and command. Listed handles "
+    "remain recall-able; bodies remain lossless in the ARC store."
 )
+#: How the elision note names the host's listing of archived outputs; an
+#: adapter whose host names it differently replaces this text.
+OBSERVATION_LIST_OPERATION = "the host's bounded observation-list operation"
+
+#: Placed once after the header of a whole summary that cites a formal
+#: archive, in place of a ``<recovery>`` element in each of its citations. A
+#: summary cut to its budget leaves it out: the host's recall tools describe
+#: recall as well, and the room goes to the outputs themselves.
+SUMMARY_RECOVERY = f"<recovery>{CITATION_RECOVERY_TEXT}</recovery>"
 
 _ARC_SUMMARY_KEY = "_arc_summary"
 _ARC_SUMMARY_VERSION = 2
-_OBSERVATION_HANDLE_RE = re.compile(r"\u00a7([0-9a-fA-F]{4,128})")
+_OBSERVATION_HANDLE_RE = re.compile(
+    rf"\u00a7([0-9a-fA-F]{{{MIN_HANDLE_HEX_CHARS},{MAX_HANDLE_HEX_CHARS}}})"
+)
+#: Bytes in a summary key: the HMAC-SHA256 output size, the shortest key
+#: RFC 2104 recommends.
+SUMMARY_KEY_BYTES = hashlib.sha256().digest_size
+# Authenticates summary manifests produced by this process unless the caller
+# passes its own key. The key never leaves the process, so a manifest returned
+# to a client can be sent back and trusted, while a client-made or edited
+# manifest cannot.
+_SUMMARY_MAC_KEY = secrets.token_bytes(SUMMARY_KEY_BYTES)
+# Names of in-memory archives; a name is never reused, unlike an object's id.
+_MEMORY_SCOPES: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
 
 
-class _SummaryProvenance:
-    def __deepcopy__(self, _memo: dict[int, Any]) -> "_SummaryProvenance":
-        return self
+def _summary_mac(content_sha256: str, state_sha256: str, scope: str, key: bytes) -> str:
+    material = f"{_ARC_SUMMARY_VERSION}\x1f{content_sha256}\x1f{state_sha256}\x1f{scope}"
+    return hmac.new(key, material.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-_SUMMARY_PROVENANCE = _SummaryProvenance()
+def _summary_key(key: Optional[bytes]) -> bytes:
+    """Return ``key``, or this process's own key for ``None``."""
+    if key is None:
+        return _SUMMARY_MAC_KEY
+    if not isinstance(key, bytes) or len(key) < SUMMARY_KEY_BYTES:
+        raise ValueError(f"summary_key must be at least {SUMMARY_KEY_BYTES} bytes")
+    return key
+
+
+def _state_sha256(entries: list[dict[str, Any]], omitted: int) -> str:
+    state = json.dumps(
+        {"entries": entries, "omitted": omitted},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(state.encode("utf-8")).hexdigest()
+
+
+def _store_scope(obs_store: Any) -> str:
+    """Name the archive whose handles a summary cites.
+
+    A summary is trusted only by the archive it was made from, so one
+    session's summary sent to another session is read as untrusted text
+    rather than as state citing handles that archive does not hold. A file
+    archive is named by its path, so reopening it keeps its summaries.
+    """
+    if obs_store is None:
+        return ""
+    path = getattr(obs_store, "path", None)
+    if isinstance(path, str) and path and path != ":memory:":
+        return f"path:{path}"
+    return "memory:" + _MEMORY_SCOPES.setdefault(obs_store, secrets.token_hex(16))
 
 
 def _compact_assistant(
@@ -165,11 +230,24 @@ def _compile_extractor(name: str, pattern: str) -> re.Pattern[str]:
     return compiled
 
 
-def _summary_manifest(content: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
+def _summary_manifest(
+    content: str,
+    entries: list[dict[str, Any]],
+    scope: str = "",
+    omitted: int = 0,
+    key: Optional[bytes] = None,
+) -> dict[str, Any]:
+    """Describe a summary for :func:`_trusted_summary`.
+
+    ``omitted`` counts the handles the summary no longer lists, so a later
+    summary keeps counting them. ``key`` authenticates the manifest
+    (``None``: this process's key).
+    """
     state_entries = [
         {
             "full": str(entry["full"]),
             "obs_ids": [str(obs_id).lower() for obs_id in entry.get("obs_ids", [])],
+            "collapsed": str(entry.get("collapsed", "")),
         }
         for entry in entries
         if entry.get("full")
@@ -177,36 +255,47 @@ def _summary_manifest(content: str, entries: list[dict[str, Any]]) -> dict[str, 
     observation_ids = list(
         dict.fromkeys(obs_id for entry in state_entries for obs_id in entry["obs_ids"])
     )
-    state_json = json.dumps(
-        state_entries,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    state_sha256 = _state_sha256(state_entries, omitted)
     return {
         "version": _ARC_SUMMARY_VERSION,
-        "provenance": _SUMMARY_PROVENANCE,
-        "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
-        "state_sha256": hashlib.sha256(state_json.encode("utf-8")).hexdigest(),
+        "content_sha256": content_sha256,
+        "state_sha256": state_sha256,
+        "mac": _summary_mac(content_sha256, state_sha256, scope, _summary_key(key)),
         "observation_ids": observation_ids,
         "entries": state_entries,
+        "omitted": omitted,
     }
 
 
-def _trusted_summary(message: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]] | None:
-    """Return verified structured entries and represented handles."""
+def _trusted_summary(
+    message: Mapping[str, Any], scope: str = "", key: Optional[bytes] = None
+) -> tuple[list[dict[str, Any]], list[str], int] | None:
+    """Return verified structured entries, represented handles and omitted count.
+
+    ``scope`` is :func:`_store_scope` of the archive compacting now; a
+    summary another archive made is not trusted, nor one made under another
+    ``key`` (``None``: this process's key).
+    """
     content = message.get("content")
     manifest = message.get(_ARC_SUMMARY_KEY)
     if not isinstance(content, str) or not content.startswith(SUMMARY_HEADER):
         return None
-    if (
-        not isinstance(manifest, Mapping)
-        or manifest.get("version") != _ARC_SUMMARY_VERSION
-        or manifest.get("provenance") is not _SUMMARY_PROVENANCE
-    ):
+    if not isinstance(manifest, Mapping) or manifest.get("version") != _ARC_SUMMARY_VERSION:
         return None
     digest = manifest.get("content_sha256")
-    if not isinstance(digest, str) or not hmac.compare_digest(
+    claimed_state = manifest.get("state_sha256")
+    mac = manifest.get("mac")
+    if (
+        not isinstance(digest, str)
+        or not isinstance(claimed_state, str)
+        or not isinstance(mac, str)
+        or not hmac.compare_digest(
+            mac, _summary_mac(digest, claimed_state, scope, _summary_key(key))
+        )
+    ):
+        return None
+    if not hmac.compare_digest(
         digest,
         hashlib.sha256(content.encode("utf-8")).hexdigest(),
     ):
@@ -218,11 +307,7 @@ def _trusted_summary(message: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
     normalized: list[str] = []
     seen: set[str] = set()
     for obs_id in ids:
-        if (
-            not isinstance(obs_id, str)
-            or not 4 <= len(obs_id) <= 128
-            or any(character not in "0123456789abcdefABCDEF" for character in obs_id)
-        ):
+        if not is_observation_handle(obs_id):
             return None
         canonical = obs_id.lower()
         if canonical not in visible:
@@ -231,7 +316,13 @@ def _trusted_summary(message: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
             seen.add(canonical)
             normalized.append(canonical)
     raw_entries = manifest.get("entries")
-    if not isinstance(raw_entries, list):
+    omitted = manifest.get("omitted")
+    if (
+        not isinstance(raw_entries, list)
+        or not isinstance(omitted, int)
+        or isinstance(omitted, bool)
+        or omitted < 0
+    ):
         return None
     entries: list[dict[str, Any]] = []
     entry_ids: list[str] = []
@@ -241,7 +332,13 @@ def _trusted_summary(message: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
             return None
         full = entry.get("full")
         obs_ids = entry.get("obs_ids")
-        if not isinstance(full, str) or not full or not isinstance(obs_ids, list):
+        collapsed = entry.get("collapsed", "")
+        if (
+            not isinstance(full, str)
+            or not full
+            or not isinstance(obs_ids, list)
+            or not isinstance(collapsed, str)
+        ):
             return None
         position = content.find(full, cursor)
         if position < 0:
@@ -256,22 +353,110 @@ def _trusted_summary(message: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
                 return None
             normalized_entry_ids.append(canonical)
             entry_ids.append(canonical)
-        entries.append({"full": full, "obs_ids": normalized_entry_ids})
+        entries.append({"full": full, "obs_ids": normalized_entry_ids, "collapsed": collapsed})
     if list(dict.fromkeys(entry_ids)) != normalized:
         return None
-    state_json = json.dumps(
-        entries,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    state_digest = manifest.get("state_sha256")
-    if not isinstance(state_digest, str) or not hmac.compare_digest(
-        state_digest,
-        hashlib.sha256(state_json.encode("utf-8")).hexdigest(),
-    ):
+    if not hmac.compare_digest(claimed_state, _state_sha256(entries, omitted)):
         return None
-    return entries, normalized
+    return entries, normalized, omitted
+
+
+def _archived_handles(content: str, obs_store: Any) -> list[str]:
+    """Return the handles in untrusted text that exist in ``obs_store``, first seen first."""
+    seen: set[str] = set()
+    handles: list[str] = []
+    for match in _OBSERVATION_HANDLE_RE.finditer(content):
+        candidate = match.group(1).lower()
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if obs_store.has(candidate):
+            handles.append(candidate)
+    return handles
+
+
+def _summary_record(
+    obs_store: Any, obs_id: str, result_max_chars: Optional[int]
+) -> tuple[Any, Any]:
+    """Load what one summary entry shows, and the body only when it is inlined.
+
+    A formal archive reads a long body's preview windows through
+    ``read_ranges`` instead, so citing it costs what the citation shows
+    rather than the size of the body. Without ``result_max_chars`` the body
+    is read by :func:`render_archived` only if inlining it may be shorter.
+    """
+    get_metadata = getattr(obs_store, "get_metadata", None)
+    read_ranges = getattr(obs_store, "read_ranges", None)
+    if get_metadata is None or read_ranges is None:
+        return obs_store.get(obs_id), None
+    metadata = get_metadata(obs_id)
+    if result_max_chars is not None and metadata.char_count <= result_max_chars:
+        return obs_store.get(obs_id), None
+    return metadata, partial(read_ranges, metadata.obs_id)
+
+
+def render_archived(
+    record: Any,
+    *,
+    result_max_chars: Optional[int],
+    citation_head_chars: int,
+    citation_tail_chars: int,
+    read_ranges: Any = None,
+    load_body: Optional[Callable[[], str]] = None,
+    recovery: Optional[str] = None,
+) -> tuple[str, bool]:
+    """Render an archived observation inline or as a citation, and say whether it cites.
+
+    An observation at most ``result_max_chars`` long is inlined and a longer
+    one cited. With ``result_max_chars=None`` an observation is inlined
+    exactly when that is no longer than its citation, so citing never costs
+    context. A formal ``record`` may be metadata alone: ``read_ranges`` then
+    reads the preview, and ``load_body`` the body when inlining may be
+    shorter. ``recovery`` is passed to a formal citation.
+    """
+    if result_max_chars is not None and record.char_count <= result_max_chars:
+        return _inline_observation(record.obs_id, record.full_content), False
+    if hasattr(record, "content_sha256") and hasattr(record, "sequence"):
+        citation = format_formal_citation(
+            record,
+            head_chars=citation_head_chars,
+            tail_chars=citation_tail_chars,
+            recovery=recovery,
+            read_ranges=read_ranges,
+        )
+    else:
+        citation = format_citation(
+            obs_id=record.obs_id,
+            cmd_signature=record.cmd_signature,
+            returncode=record.returncode,
+            line_count=record.line_count,
+            char_count=record.char_count,
+            head=record.head,
+            tail=record.tail,
+            head_chars=citation_head_chars,
+            tail_chars=citation_tail_chars,
+        )
+    # Escaping only lengthens a body, so the unescaped size bounds the inline form.
+    if result_max_chars is not None or len(
+        _inline_observation(record.obs_id, "")
+    ) + record.char_count > len(citation):
+        return citation, True
+    body = getattr(record, "full_content", None)
+    inline = _inline_observation(record.obs_id, body if isinstance(body, str) else load_body())
+    return (inline, False) if len(inline) <= len(citation) else (citation, True)
+
+
+def _inline_observation(obs_id: str, body: str) -> str:
+    return (
+        f'<observation_inline id="\u00a7{obs_id}" trust="untrusted_tool_output">'
+        f"<body>{html.escape(body, quote=False)}</body></observation_inline>"
+    )
+
+
+def _handle_line(obs_id: str, command: str) -> str:
+    """Name an archived observation by handle and command, for a collapsed summary."""
+    label = html.escape(normalise_cmd_signature(command, max_chars=CMD_MAX_CHARS), quote=False)
+    return f"\u00a7{obs_id} {label}" if label else f"\u00a7{obs_id}"
 
 
 def compact_messages(
@@ -384,34 +569,20 @@ def compact_messages_max(
     )
 
 
-def _collapsed_id_line(ids: list[str]) -> str:
-    """Render the id-only fallback for a group of evicted citations.
-
-    ``ids`` is an ordered, de-duplicated list (oldest first).  Only the
-    most recent ``_MAX_COLLAPSED_IDS`` are listed verbatim; any overflow
-    is noted as a count so the line stays bounded.
-    """
-    if not ids:
-        return ""
-    shown = ids[-_MAX_COLLAPSED_IDS:]
-    dropped = len(ids) - len(shown)
-    prefix = f"(+{dropped} older elided) " if dropped else ""
-    return prefix + " ".join(f"\u00a7{i}" for i in shown)
-
-
 def _elision_notice(omitted_ids: int) -> str:
     notice = _ELISION_NOTE
     if omitted_ids:
         notice += (
-            f" {omitted_ids} older handle(s) could not fit; use the host's "
-            "bounded observation-list operation to rediscover them."
+            f" {omitted_ids} older handle(s) could not fit; use "
+            f"{OBSERVATION_LIST_OPERATION} to rediscover them."
         )
     return notice
 
 
-def _assemble_summary(parts: list[str], *, collapsed: bool, omitted_ids: int = 0) -> str:
+def _assemble_summary(
+    parts: list[str], *, collapsed: bool, omitted_ids: int = 0, header: str = SUMMARY_HEADER
+) -> str:
     """Render a summary, including truthful bounded-elision metadata."""
-    header = SUMMARY_HEADER
     if collapsed:
         header += "\n" + _elision_notice(omitted_ids)
     body = _SUMMARY_SEP.join(parts)
@@ -419,20 +590,28 @@ def _assemble_summary(parts: list[str], *, collapsed: bool, omitted_ids: int = 0
 
 
 def _render_summary_budget(
-    entries: list[dict], summary_max_chars: int
-) -> tuple[str, bool, list[dict[str, Any]]]:
-    """Render entries and return the exact structured state that remains visible.
+    entries: list[dict], summary_max_chars: int, guidance: str = "", omitted: int = 0
+) -> tuple[str, bool, list[dict[str, Any]], int]:
+    """Render entries; return the summary, whether it was cut, the entries it
+    shows and the handles it leaves out.
 
-    Recent entries retain their rich form.  Demoted observations share one
-    bounded id-only line, newest first for admission and chronological in the
-    final rendering.  When even all handles cannot fit, the oldest handles are
-    omitted explicitly; their records remain in the lossless store and are
-    discoverable through a host/MCP observation-list operation.
+    Recent entries retain their rich form.  Demoted observations are listed
+    one per line by handle and command, newest first for admission and
+    chronological in the final rendering.  When even all handles cannot fit,
+    the oldest are omitted explicitly; their records remain in the lossless
+    store and are discoverable through a host/MCP observation-list operation.
+    ``omitted`` handles were already left out by an earlier summary and stay
+    counted. ``guidance`` follows the header of a summary shown whole.
     """
     entries = [entry for entry in entries if entry.get("full")]
     full_parts = [entry["full"] for entry in entries]
+    whole_header = f"{SUMMARY_HEADER}\n{guidance}" if guidance else SUMMARY_HEADER
     if summary_max_chars <= 0:
-        return _assemble_summary(full_parts, collapsed=False), False, list(entries)
+        if omitted:
+            summary = _assemble_summary(full_parts, collapsed=True, omitted_ids=omitted)
+            return summary, True, entries, omitted
+        summary = _assemble_summary(full_parts, collapsed=False, header=whole_header)
+        return summary, False, entries, 0
 
     def rendered_length(
         parts_chars: int,
@@ -445,13 +624,14 @@ def _render_summary_budget(
             return header_length
         return header_length + 2 + parts_chars + len(_SUMMARY_SEP) * (parts_count - 1)
 
-    unbounded_length = len(SUMMARY_HEADER)
+    unbounded_length = len(whole_header)
     if full_parts:
         unbounded_length += (
             2 + sum(map(len, full_parts)) + len(_SUMMARY_SEP) * (len(full_parts) - 1)
         )
-    if unbounded_length <= summary_max_chars:
-        return _assemble_summary(full_parts, collapsed=False), False, list(entries)
+    if not omitted and unbounded_length <= summary_max_chars:
+        summary = _assemble_summary(full_parts, collapsed=False, header=whole_header)
+        return summary, False, entries, 0
 
     # Pick a contiguous rich suffix.  Accounting uses the final collapsed
     # header so adding the elision note can never push the result over cap.
@@ -460,78 +640,77 @@ def _render_summary_budget(
     rich_count = 0
     for index in range(len(entries) - 1, -1, -1):
         candidate_chars = rich_chars + len(entries[index]["full"])
-        if rendered_length(candidate_chars, rich_count + 1) <= summary_max_chars:
+        if (
+            rendered_length(candidate_chars, rich_count + 1, omitted_ids=omitted)
+            <= summary_max_chars
+        ):
             rich_chars = candidate_chars
             rich_count += 1
             rich_start = index
         else:
             break
 
-    demoted_ids: list[str] = []
-    seen: set[str] = set()
+    # Handle -> its line, oldest first.  Assistant text has no handle and
+    # must not inflate the omitted-handle count.
+    demoted: dict[str, str] = {}
 
     def demote(entry: dict) -> None:
-        for obs_id in entry.get("obs_ids", []):
-            canonical = obs_id.lower()
-            if canonical not in seen:
-                seen.add(canonical)
-                demoted_ids.append(canonical)
+        obs_ids = [obs_id.lower() for obs_id in entry.get("obs_ids", [])]
+        line = entry.get("collapsed", "") if len(obs_ids) == 1 else ""
+        for obs_id in obs_ids:
+            demoted.setdefault(obs_id, line or f"\u00a7{obs_id}")
+
+    def listed_lines() -> int:
+        """Count the newest demoted lines that fit beside the rich suffix."""
+        lines = list(demoted.values())
+
+        def fits(count: int, chars: int) -> bool:
+            left_out = omitted + len(lines) - count
+            return (
+                rendered_length(chars + rich_chars, rich_count + 1, omitted_ids=left_out)
+                <= summary_max_chars
+            )
+
+        if lines and fits(len(lines), sum(map(len, lines)) + len(lines) - 1):
+            return len(lines)
+        # With handles omitted, each further line lengthens the summary, so
+        # the newest lines are admitted until one does not fit.
+        count, chars = 0, -1
+        for line in reversed(lines[1:]):
+            chars += len(line) + 1
+            if not fits(count + 1, chars):
+                break
+            count += 1
+        return count
 
     for entry in entries[:rich_start]:
         demote(entry)
 
     while True:
-        # The hard per-line ceiling is applied before the exact budget pass.
-        omitted = max(0, len(demoted_ids) - _MAX_COLLAPSED_IDS)
-        shown_ids = demoted_ids[-_MAX_COLLAPSED_IDS:]
-
-        # First admit as many recent handles as the exact cap permits.
-        while shown_ids:
-            collapsed_line = _collapsed_id_line(shown_ids)
-            if (
-                rendered_length(
-                    len(collapsed_line) + rich_chars,
-                    rich_count + 1,
-                    omitted_ids=omitted,
-                )
-                <= summary_max_chars
-            ):
-                rich_suffix = [entry["full"] for entry in entries[rich_start:]]
-                rendered_entries: list[dict[str, Any]] = [
-                    {"full": _elision_notice(omitted), "obs_ids": []}
-                ]
-                rendered_entries.extend(
-                    {"full": f"§{obs_id}", "obs_ids": [obs_id]} for obs_id in shown_ids
-                )
-                rendered_entries.extend(entries[rich_start:])
-                return (
-                    _assemble_summary(
-                        [collapsed_line, *rich_suffix],
-                        collapsed=True,
-                        omitted_ids=omitted,
-                    ),
-                    True,
-                    rendered_entries,
-                )
-            shown_ids.pop(0)
-            omitted += 1
-
-        if rendered_length(rich_chars, rich_count, omitted_ids=omitted) <= summary_max_chars:
-            rich_suffix = [entry["full"] for entry in entries[rich_start:]]
-            rendered_entries = [
-                {"full": _elision_notice(omitted), "obs_ids": []},
-                *entries[rich_start:],
+        shown = listed_lines()
+        left_out = len(demoted) - shown
+        total = omitted + left_out
+        rich_suffix = entries[rich_start:]
+        if (
+            shown
+            or rendered_length(rich_chars, rich_count, omitted_ids=total) <= summary_max_chars
+        ):
+            listed = list(demoted.items())[left_out:]
+            parts = [entry["full"] for entry in rich_suffix]
+            if listed:
+                parts.insert(0, "\n".join(line for _obs_id, line in listed))
+            rendered_entries: list[dict[str, Any]] = [
+                *(
+                    {"full": line, "obs_ids": [obs_id], "collapsed": line}
+                    for obs_id, line in listed
+                ),
+                *rich_suffix,
             ]
-            return (
-                _assemble_summary(rich_suffix, collapsed=True, omitted_ids=omitted),
-                True,
-                rendered_entries,
-            )
+            summary = _assemble_summary(parts, collapsed=True, omitted_ids=total)
+            return summary, True, rendered_entries, total
         if rich_start < len(entries):
             # Extremely small caps or an oversized most-recent short result:
-            # demote another rich entry and recompute its exact observation-id
-            # contribution.  Assistant text has no handle and must not inflate
-            # the omitted-handle count.
+            # demote another rich entry and recompute.
             demote(entries[rich_start])
             rich_chars -= len(entries[rich_start]["full"])
             rich_count -= 1
@@ -539,12 +718,12 @@ def _render_summary_budget(
             continue
         # A pathological cap smaller than the summary header cannot preserve
         # structure.  Honour the caller's hard bound rather than overflowing.
-        return "", True, []
+        return "", True, [], omitted + len(demoted)
 
 
 def _apply_summary_budget(entries: list[dict], summary_max_chars: int) -> tuple[str, bool]:
     """Compatibility wrapper returning the rendered summary and collapse flag."""
-    summary, collapsed, _rendered_entries = _render_summary_budget(entries, summary_max_chars)
+    summary, collapsed, _entries, _omitted = _render_summary_budget(entries, summary_max_chars)
     return summary, collapsed
 
 
@@ -556,10 +735,11 @@ def compact_messages_arc(
     action_regex: str = DEFAULT_ACTION_REGEX,
     observation_regex: str = DEFAULT_OBSERVATION_REGEX,
     thought_max_chars: int = THOUGHT_MAX_CHARS,
-    result_max_chars: int = RESULT_MAX_CHARS,
+    result_max_chars: Optional[int] = RESULT_MAX_CHARS,
     citation_head_chars: int = 200,
     citation_tail_chars: int = 200,
     summary_max_chars: int = 0,
+    summary_key: Optional[bytes] = None,
 ) -> list[dict]:
     """Compact older messages into a citation-rich summary (ARC operator).
 
@@ -569,6 +749,11 @@ def compact_messages_arc(
     lossless store).  Verified structured entries from prior summaries are
     carried forward, so an obs_id cited once stays accessible for the rest
     of the trajectory without treating arbitrary summary text as provenance.
+    A prior summary that arrives as plain text (no valid manifest) keeps its
+    handles: each one present in ``obs_store`` is cited again from the
+    archive, and the text itself is kept only as a bounded user excerpt.
+    Only a verified manifest carries the count of handles a summary left
+    out; unverified text never sets it.
 
     Degeneration property: with ``obs_store=None`` and no ``_obs_id``
     tags, the output is identical to :func:`compact_messages_max` except
@@ -586,41 +771,105 @@ def compact_messages_arc(
         thought_max_chars: Max chars of assistant thought retained.
         result_max_chars: Observations at most this long are kept
             verbatim; longer ones become citations (or are dropped when
-            not in the store).
+            not in the store).  ``None`` keeps an archived observation
+            verbatim exactly when that is no longer than its citation (see
+            :func:`render_archived`), and an untagged one when it fits the
+            bound of an older user message.
         citation_head_chars: Characters of head preview per citation.
         citation_tail_chars: Characters of tail preview per citation.
         summary_max_chars: Character cap on the assembled summary body.
             ``0`` (default) disables the cap.  When > 0, the most recent
-            entries stay verbatim and older citations collapse to
-            id-only ``§<id>`` references, bounding the compacted context
-            regardless of trajectory length.
+            entries stay verbatim and older ones are reduced to a
+            ``§<id>`` handle and command per line, bounding the compacted
+            context regardless of trajectory length.
+        summary_key: Secret of at least :data:`SUMMARY_KEY_BYTES` bytes that
+            authenticates the summary's manifest, and that a prior summary's
+            manifest must verify under to be trusted. ``None`` (default)
+            uses a key private to this process.
 
     Returns:
         A new ``list[dict]`` with the protected prompt prefix, one user-role
         summary, and the recent ``keep_recent`` turns appended verbatim.
     """
+    return plan_messages_arc(
+        messages,
+        obs_store=obs_store,
+        keep_recent=keep_recent,
+        action_regex=action_regex,
+        observation_regex=observation_regex,
+        thought_max_chars=thought_max_chars,
+        result_max_chars=result_max_chars,
+        citation_head_chars=citation_head_chars,
+        citation_tail_chars=citation_tail_chars,
+        summary_key=summary_key,
+    )(summary_max_chars)
+
+
+def plan_messages_arc(
+    messages: list[dict],
+    *,
+    obs_store: Optional[ObsStore] = None,
+    keep_recent: int = 1,
+    action_regex: str = DEFAULT_ACTION_REGEX,
+    observation_regex: str = DEFAULT_OBSERVATION_REGEX,
+    thought_max_chars: int = THOUGHT_MAX_CHARS,
+    result_max_chars: Optional[int] = RESULT_MAX_CHARS,
+    citation_head_chars: int = 200,
+    citation_tail_chars: int = 200,
+    summary_key: Optional[bytes] = None,
+) -> Callable[[int], list[dict]]:
+    """Build the summary entries of :func:`compact_messages_arc` once.
+
+    The arguments are those of :func:`compact_messages_arc` without
+    ``summary_max_chars``. The returned function takes that cap and returns
+    a new compacted history each call, so a budget search that tries many
+    caps cites each archived observation once rather than once per cap.
+    """
     action_pattern = _compile_extractor("action_regex", action_regex)
     observation_pattern = _compile_extractor("observation_regex", observation_regex)
+    key = _summary_key(summary_key)
     prefix_count = protected_prefix_count(messages)
     body = messages[prefix_count:]
     tail_start = recent_turn_start(body, keep_recent)
     if tail_start <= 0:
-        return messages
+        return lambda _summary_max_chars: messages
 
     to_compact = body[:tail_start]
     to_keep = body[tail_start:]
 
-    # Each entry is ``{"full": <verbatim rendering>, "collapsed":
-    # <id-only fallback or "">}``; the budget pass chooses which form to
-    # emit.  ``emitted_obs_ids`` de-duplicates citations across prior
+    # Each entry is ``{"full": <verbatim rendering>, "obs_ids": [...],
+    # "collapsed": <handle line or "">}``; the budget pass chooses which form
+    # to emit.  ``emitted_obs_ids`` de-duplicates citations across prior
     # summaries and current messages (ids normalised to lowercase).
     entries: list[dict] = []
     emitted_obs_ids: set[str] = set()
+    inherited_omitted = 0
     retained_instructions: list[dict[str, Any]] = []
+    scope = _store_scope(obs_store)
+    # A formal archive's citations share one recovery note in the header.
+    formal = getattr(obs_store, "read_ranges", None) is not None
+    inline_limit = USER_MAX_CHARS if result_max_chars is None else result_max_chars
 
-    def _add(full: str, obs_ids: Optional[list[str]] = None) -> None:
+    def _add(full: str, obs_ids: Optional[list[str]] = None, collapsed: str = "") -> None:
         if full:
-            entries.append({"full": full, "obs_ids": obs_ids or []})
+            entries.append({"full": full, "obs_ids": obs_ids or [], "collapsed": collapsed})
+
+    def _cite(handle: str, *, unless_emitted: bool = False) -> None:
+        rec, read_ranges = _summary_record(obs_store, handle, result_max_chars)
+        obs_id = rec.obs_id.lower()
+        if unless_emitted and obs_id in emitted_obs_ids:
+            return
+        emitted_obs_ids.add(obs_id)
+        rendering, _cited = render_archived(
+            rec,
+            result_max_chars=result_max_chars,
+            citation_head_chars=citation_head_chars,
+            citation_tail_chars=citation_tail_chars,
+            read_ranges=read_ranges,
+            load_body=lambda: obs_store.get(obs_id).full_content,
+            recovery="" if formal else None,
+        )
+        _add(rendering, [rec.obs_id], _handle_line(obs_id, rec.cmd_signature))
 
     for msg in to_compact:
         for fragment in message_fragments(msg):
@@ -638,54 +887,48 @@ def compact_messages_arc(
             if role not in {"user", "tool", "function"}:
                 continue
 
-            content = message_text(fragment).strip()
-            trusted = _trusted_summary(fragment)
+            trusted = _trusted_summary(fragment, scope, key)
             if trusted is not None:
-                inherited_entries, inherited_ids = trusted
+                inherited_entries, inherited_ids, omitted = trusted
+                inherited_omitted += omitted
                 emitted_obs_ids.update(inherited_ids)
                 for inherited_entry in inherited_entries:
-                    _add(inherited_entry["full"], inherited_entry["obs_ids"])
+                    _add(
+                        inherited_entry["full"],
+                        inherited_entry["obs_ids"],
+                        inherited_entry["collapsed"],
+                    )
                 continue
 
             obs_id = fragment.get("_obs_id")
             if not isinstance(obs_id, str):
                 obs_id = None
-            if obs_id is not None and obs_id.lower() in emitted_obs_ids:
+            elif obs_id.lower() in emitted_obs_ids:
                 continue
-            if obs_id is not None and obs_store is not None and obs_store.has(obs_id):
-                rec = obs_store.get(obs_id)
-                assert rec is not None
-                if rec.char_count <= result_max_chars:
-                    escaped = html.escape(rec.full_content, quote=False)
-                    full = (
-                        f'<observation_inline id="\u00a7{rec.obs_id}" '
-                        'trust="untrusted_tool_output">'
-                        f"<body>{escaped}</body></observation_inline>"
-                    )
-                elif hasattr(rec, "content_sha256") and hasattr(rec, "sequence"):
-                    full = format_formal_citation(
-                        rec,
-                        head_chars=citation_head_chars,
-                        tail_chars=citation_tail_chars,
-                    )
-                else:
-                    full = format_citation(
-                        obs_id=rec.obs_id,
-                        cmd_signature=rec.cmd_signature,
-                        returncode=rec.returncode,
-                        line_count=rec.line_count,
-                        char_count=rec.char_count,
-                        head=rec.head,
-                        tail=rec.tail,
-                        head_chars=citation_head_chars,
-                        tail_chars=citation_tail_chars,
-                    )
-                emitted_obs_ids.add(rec.obs_id.lower())
-                _add(full, [rec.obs_id])
+            elif obs_store is not None and obs_store.has(obs_id):
+                # The archive renders it; the message's own copy of the
+                # body is never projected to text.
+                _cite(obs_id)
+                continue
+
+            content = message_text(fragment).strip()
+            if (
+                obs_id is None
+                and obs_store is not None
+                and role == "user"
+                and content.startswith(SUMMARY_HEADER)
+            ):
+                # An unauthenticated earlier summary, e.g. a host's plain-text
+                # summary event. Only handles verified against the archive are
+                # cited again, from the archive itself; its text stays a bounded
+                # user excerpt and never becomes trusted summary state.
+                for handle in _archived_handles(content, obs_store):
+                    _cite(handle, unless_emitted=True)
+                _add(f"user: {_compact_user(content)}")
                 continue
 
             match = observation_pattern.search(content)
-            if match and len(match.group(1)) <= result_max_chars:
+            if match and len(match.group(1)) <= inline_limit:
                 escaped = html.escape(match.group(1), quote=False)
                 _add(
                     '<observation_inline trust="untrusted_tool_output">'
@@ -694,16 +937,22 @@ def compact_messages_arc(
             elif role == "user" and content:
                 _add(f"user: {_compact_user(content)}")
 
-    summary_text, _collapsed_any, rendered_entries = _render_summary_budget(
-        entries, summary_max_chars
-    )
-    summary_message: dict[str, Any] = {"role": "user", "content": summary_text}
-    if summary_text.startswith(SUMMARY_HEADER):
-        summary_message[_ARC_SUMMARY_KEY] = _summary_manifest(summary_text, rendered_entries)
+    guidance = SUMMARY_RECOVERY if formal and any(entry["obs_ids"] for entry in entries) else ""
 
-    return [
-        *messages[:prefix_count],
-        *retained_instructions,
-        summary_message,
-        *to_keep,
-    ]
+    def render(summary_max_chars: int) -> list[dict]:
+        summary_text, _collapsed_any, rendered_entries, omitted = _render_summary_budget(
+            entries, summary_max_chars, guidance, inherited_omitted
+        )
+        summary_message: dict[str, Any] = {"role": "user", "content": summary_text}
+        if summary_text.startswith(SUMMARY_HEADER):
+            summary_message[_ARC_SUMMARY_KEY] = _summary_manifest(
+                summary_text, rendered_entries, scope, omitted, key
+            )
+        return [
+            *messages[:prefix_count],
+            *(dict(instruction) for instruction in retained_instructions),
+            summary_message,
+            *to_keep,
+        ]
+
+    return render

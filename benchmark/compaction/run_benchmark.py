@@ -28,6 +28,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--context-chars", type=int, default=24_000)
     parser.add_argument("--keep-recent", type=int, default=0)
     parser.add_argument("--seed", type=int, default=20260829)
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        help=(
+            "file or directory of real tool outputs; each file becomes one observation, "
+            "verbatim, in path order (replaces the generated trajectory and --body-chars)"
+        ),
+    )
     args = parser.parse_args(argv)
     for name in ("observations", "body_chars", "context_chars"):
         if getattr(args, name) <= 0:
@@ -43,6 +51,7 @@ def main(argv: list[str] | None = None) -> None:
         context_chars=args.context_chars,
         keep_recent=args.keep_recent,
         seed=args.seed,
+        corpus=args.corpus,
     )
     result_path = output_dir / "benchmark-results.json"
     result_path.write_text(
@@ -60,7 +69,16 @@ def run_benchmark(
     context_chars: int,
     seed: int,
     keep_recent: int = 0,
+    corpus: Path | None = None,
 ) -> dict[str, Any]:
+    rng = random.Random(seed)
+    if corpus is None:
+        items = [_observation(rng, index, body_chars, seed) for index in range(observations)]
+        needles = [f"VERIFY-{seed}-{index:04d}" for index in range(observations)]
+    else:
+        items = _corpus_items(corpus)
+        needles = [_corpus_needle(body, rng) for _command, body in items]
+        observations = len(items)
     archive_path = output_dir / "archive.sqlite3"
     if archive_path.exists():
         raise ValueError(
@@ -70,15 +88,12 @@ def run_benchmark(
         profile="formal-v1",
         archive_path=archive_path,
         keep_recent=keep_recent,
-        result_max_chars=500,
-        summary_max_chars=min(12_000, context_chars // 2),
         max_recall_units=1024,
         recalls_per_step=max(8, observations),
         context_window=context_chars + 512,
         completion_reserve=256,
         serialization_margin=128,
     )
-    rng = random.Random(seed)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": "Run the deterministic repository audit."},
         {"role": "user", "content": "Find every VERIFY marker and report exact values."},
@@ -87,16 +102,15 @@ def run_benchmark(
     write_latencies_ms: list[float] = []
 
     with CompactionRunner(config) as runner:
-        for index in range(observations):
+        for index, (command, body) in enumerate(items):
             runner.begin_step()
-            command, body = _observation(rng, index, body_chars, seed)
             started = time.perf_counter_ns()
             record = runner.record_observation(
                 command=command,
                 content=body,
                 source_key=f"benchmark-call-{index}",
-                returncode=1 if index % 17 == 16 else 0,
-                tags=["benchmark", _scenario(index)],
+                returncode=1 if corpus is None and index % 17 == 16 else 0,
+                tags=["benchmark", _scenario(index) if corpus is None else "corpus"],
             )
             write_latencies_ms.append((time.perf_counter_ns() - started) / 1e6)
             originals[record.obs_id] = body
@@ -111,10 +125,10 @@ def run_benchmark(
         # without adding an archive row.
         first_id, first_body = next(iter(originals.items()))
         retry = runner.record_observation(
-            command=_observation_command(0),
+            command=items[0][0],
             content=first_body,
             source_key="benchmark-call-0",
-            tags=["benchmark", _scenario(0)],
+            tags=["benchmark", _scenario(0) if corpus is None else "corpus"],
         )
         retry_idempotent = retry.obs_id == first_id
 
@@ -144,7 +158,7 @@ def run_benchmark(
         exact = 0
         checksum_exact = 0
         needles_exact = 0
-        for obs_id, original in originals.items():
+        for position, (obs_id, original) in enumerate(originals.items()):
             started = time.perf_counter_ns()
             reconstructed = "".join(
                 chunk.text for chunk in runner.service.text_chunks(obs_id, max_units=1024)
@@ -155,8 +169,7 @@ def run_benchmark(
                 hashlib.sha256(reconstructed.encode("utf-8")).hexdigest()
                 == runner.archive.get_metadata(obs_id).content_sha256
             )
-            marker = f"VERIFY-{seed}-{runner.archive.get_metadata(obs_id).sequence:04d}"
-            needles_exact += marker in reconstructed
+            needles_exact += needles[position] in reconstructed
 
         first_record_id = next(iter(originals))
         first_metadata = runner.archive.get_metadata(first_record_id)
@@ -171,7 +184,7 @@ def run_benchmark(
             service_pieces.append(chunk.text)
         sequential_chunk_ms = (time.perf_counter_ns() - sequential_started) / 1e6
 
-        search_marker = f"VERIFY-{seed}-{observations - 1:04d}"
+        search_marker = needles[-1]
         search_started = time.perf_counter_ns()
         search_exact = runner.archive.contains_value(search_marker)
         search_latency_ms = (time.perf_counter_ns() - search_started) / 1e6
@@ -194,10 +207,22 @@ def run_benchmark(
         "corpus": {
             "seed": seed,
             "observations": observations,
-            "body_chars_target": body_chars,
+            "body_chars_target": body_chars if corpus is None else None,
             "context_chars": context_chars,
             "keep_recent": keep_recent,
-            "public_generated_data": True,
+            "public_generated_data": corpus is None,
+            **(
+                {}
+                if corpus is None
+                else {
+                    "source": str(corpus),
+                    "files": [command.removeprefix("cat ") for command, _body in items],
+                    "body_chars": sum(len(body) for _command, body in items),
+                    "sha256": hashlib.sha256(
+                        "\0".join(body for _command, body in items).encode("utf-8")
+                    ).hexdigest(),
+                }
+            ),
         },
         "metrics": {
             "baseline_chars": baseline_chars,
@@ -247,6 +272,28 @@ def _observation(rng: random.Random, index: int, target_chars: int, seed: int) -
         rng.choice(alphabet) for _ in range(max(0, target_chars - len(prefix) - len(marker)))
     )
     return command, prefix + marker + suffix
+
+
+def _corpus_items(corpus: Path) -> list[tuple[str, str]]:
+    """Read each file with visible text as one tool output, decoded as an agent's tool shows it."""
+    root = corpus.expanduser().resolve()
+    files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+    items = []
+    for path in files:
+        body = path.read_bytes().decode("utf-8", errors="replace")
+        if body.strip():
+            name = path.name if path == root else path.relative_to(root).as_posix()
+            items.append((f"cat {name}", body))
+    if not items:
+        raise ValueError(f"corpus has no file with visible text: {root}")
+    return items
+
+
+def _corpus_needle(body: str, rng: random.Random) -> str:
+    """Pick one real line to find again, long enough for the trigram index if any is."""
+    lines = [line.rstrip("\r") for line in body.split("\n")]
+    candidates = [line for line in lines if len(line.strip()) >= 8] or [max(lines, key=len)]
+    return rng.choice(candidates)
 
 
 def _observation_command(index: int) -> str:

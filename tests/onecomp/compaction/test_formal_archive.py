@@ -4,19 +4,24 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from onecomp.compaction.formal import (
+    ArchiveBusy,
     ArchiveCapacityExceeded,
     ArchiveConfigurationMismatch,
     ArchiveIntegrityError,
     OccurrenceIdConfig,
     SourceOccurrenceConflict,
     SQLiteObservationArchive,
+    read_archive,
 )
+from tests.onecomp.fixtures.file_modes import POSIX_MODES, requires_posix_modes
 
 
 def test_identical_results_remain_distinct_occurrences(tmp_path):
@@ -31,7 +36,7 @@ def test_identical_results_remain_distinct_occurrences(tmp_path):
         assert archive.count == 2
         assert archive.verify_integrity(first.obs_id)
 
-    assert path.stat().st_mode & 0o077 == 0
+    assert not POSIX_MODES or path.stat().st_mode & 0o077 == 0
 
 
 def test_source_key_retry_is_exactly_once_and_conflicts_fail_closed(tmp_path):
@@ -234,6 +239,19 @@ def test_body_search_is_literal_exact_and_tracks_new_appends(tmp_path):
         ]
 
 
+def test_a_long_value_is_searched_at_the_cost_of_a_short_one(tmp_path):
+    body = "prefix " + "λ" * 300_000 + " suffix"
+    with SQLiteObservationArchive(tmp_path / "formal.db") as archive:
+        record = archive.append("first", body)
+        archive.append("second", "pre" + "λ" * 1_000)
+        started = time.monotonic()
+
+        assert [row.obs_id for row in archive.find_records_containing(body[3:])] == [record.obs_id]
+        assert not archive.contains_value(body[3:] + "!")
+        assert not archive.contains_value("Z" * 1_000_000)
+        assert time.monotonic() - started < 5
+
+
 def test_catalog_query_uses_unicode_casefolding(tmp_path):
     with SQLiteObservationArchive(tmp_path / "unicode-search.db") as archive:
         record = archive.append("Prüfe Straße", "body", tags=("ÜBERBLICK",))
@@ -319,7 +337,220 @@ def test_read_only_archive_recalls_without_chmod_or_writes(tmp_path, monkeypatch
         assert archive.get(record.obs_id).n_recalls == 0
         with pytest.raises(RuntimeError, match="read-only"):
             archive.append("rejected", "body")
-    assert connection_targets[-1].endswith("?mode=ro&immutable=1")
+        assert archive.immutable is False
+    # An ordinary read-only connection honours a concurrent writer's locks.
+    assert connection_targets[-1].endswith("?mode=ro")
+
+
+def test_a_read_only_open_checks_its_counters_in_one_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "formal.db"
+    writer = SQLiteObservationArchive(path)
+    writer.append("cmd", "first")
+    original = SQLiteObservationArchive._meta_get
+    committed = []
+
+    def meta_get(archive, key):
+        if archive.read_only and key == "next_sequence" and not committed:
+            # Another process commits after the reader counted the records.
+            committed.append(writer.append("cmd", "second"))
+        return original(archive, key)
+
+    monkeypatch.setattr(SQLiteObservationArchive, "_meta_get", meta_get)
+    try:
+        with SQLiteObservationArchive(path, read_only=True) as reader:
+            assert committed
+            assert reader.count == 2
+    finally:
+        writer.close()
+
+
+def test_read_only_archive_falls_back_to_immutable_when_wal_cannot_open(tmp_path, monkeypatch):
+    path = tmp_path / "formal.db"
+    with SQLiteObservationArchive(path) as archive:
+        record = archive.append("cat large.log", "exact body\n" * 100)
+        archive.checkpoint(truncate=True)
+
+    original_connect = sqlite3.connect
+
+    def sandboxed_connect(target, *args, **kwargs):
+        connection = original_connect(target, *args, **kwargs)
+        if not str(target).endswith("immutable=1"):
+            connection.close()
+            # What a sandbox that forbids the WAL shared memory reports.
+            raise sqlite3.OperationalError("unable to open database file")
+        return connection
+
+    monkeypatch.setattr("onecomp.compaction.formal.archive.sqlite3.connect", sandboxed_connect)
+    with SQLiteObservationArchive(path, read_only=True) as archive:
+        assert archive.immutable is True
+        assert archive.get(record.obs_id).full_content == "exact body\n" * 100
+
+
+def test_read_archive_retries_a_torn_immutable_read_until_it_is_consistent(tmp_path, monkeypatch):
+    path = tmp_path / "formal.db"
+    with SQLiteObservationArchive(path) as archive:
+        record = archive.append("cmd", "body")
+    attempts = []
+
+    def operation(archive):
+        attempts.append(archive.immutable)
+        if len(attempts) < 3:
+            # A writer checkpoints into the file while this read is under way.
+            stamp = os.stat(path).st_mtime_ns + 1_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+            raise sqlite3.DatabaseError("database disk image is malformed")
+        return archive.get(record.obs_id).full_content
+
+    # Pretend every connection had to fall back to lock-free immutable mode.
+    original = SQLiteObservationArchive._connect
+
+    def immutable_connect(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.immutable = True
+
+    monkeypatch.setattr(SQLiteObservationArchive, "_connect", immutable_connect)
+    assert read_archive(path, operation, timeout_seconds=5) == "body"
+    assert len(attempts) == 3
+
+    # The same error on a file nobody changed is the archive's own fault.
+    attempts.clear()
+
+    def broken(_archive):
+        attempts.append(1)
+        raise sqlite3.DatabaseError("no such table: observations")
+
+    started = time.monotonic()
+    with pytest.raises(sqlite3.DatabaseError, match="no such table"):
+        read_archive(path, broken, timeout_seconds=30)
+    assert attempts == [1] and time.monotonic() - started < 5
+
+
+def test_read_archive_does_not_retry_errors_of_a_locked_reader(tmp_path):
+    path = tmp_path / "formal.db"
+    with SQLiteObservationArchive(path) as archive:
+        archive.append("cmd", "body")
+    attempts = []
+
+    def operation(_archive):
+        attempts.append(1)
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        read_archive(path, operation, timeout_seconds=5)
+    assert attempts == [1]
+
+
+def test_checkpoint_waits_for_a_reader_instead_of_failing(tmp_path):
+    path = tmp_path / "formal.db"
+    writer = SQLiteObservationArchive(path, timeout_seconds=10)
+    writer.append("cmd", "first")
+    reader = sqlite3.connect(path, check_same_thread=False)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM observations").fetchone()
+    writer.append("cmd", "second")
+    release = threading.Timer(0.3, reader.rollback)
+    release.start()
+    try:
+        writer.checkpoint(truncate=True)  # busy until the reader lets go
+    finally:
+        release.join()
+        reader.close()
+        writer.close()
+
+
+def test_checkpoint_reports_lasting_contention_as_transient(tmp_path):
+    path = tmp_path / "formal.db"
+    writer = SQLiteObservationArchive(path, timeout_seconds=0.2)
+    writer.append("cmd", "first")
+    reader = sqlite3.connect(path)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM observations").fetchone()
+    writer.append("cmd", "second")
+    try:
+        with pytest.raises(ArchiveBusy):
+            writer.checkpoint(truncate=True)
+    finally:
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), True, "30"])
+def test_a_lock_wait_is_none_or_a_positive_finite_time(tmp_path, timeout):
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        SQLiteObservationArchive(tmp_path / "formal.db", timeout_seconds=timeout)
+
+
+def test_without_a_deadline_a_writer_waits_for_another_process_lock(tmp_path):
+    path = tmp_path / "formal.db"
+    writer = SQLiteObservationArchive(path)
+    assert writer.timeout_seconds is None
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.5, other.rollback)
+    release.start()
+    try:
+        started = time.monotonic()
+        writer.append("cmd", "body")  # waits until the other writer lets go
+        assert time.monotonic() - started >= 0.4
+        reader = sqlite3.connect(path, check_same_thread=False)
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM observations").fetchone()
+        writer.append("cmd", "second")
+        let_go = threading.Timer(0.3, reader.rollback)
+        let_go.start()
+        writer.checkpoint(truncate=True)  # waits until the reader lets go
+        let_go.join()
+        reader.close()
+    finally:
+        release.join()
+        other.close()
+        writer.close()
+
+
+def test_with_a_deadline_a_lasting_lock_is_reported_as_busy(tmp_path):
+    path = tmp_path / "formal.db"
+    writer = SQLiteObservationArchive(path, timeout_seconds=0.2)
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(ArchiveBusy):
+            writer.append("cmd", "body")
+    finally:
+        other.close()
+        writer.close()
+
+
+def test_counting_records_and_finding_a_line_write_nothing(tmp_path):
+    with SQLiteObservationArchive(tmp_path / "formal.db") as archive:
+        record = archive.append("cmd", "line\n")
+        archive.record_recall(record.obs_id, 1)
+        before = archive._conn.total_changes
+        assert archive.count == len(archive) == archive.n_records == 1
+        assert archive.contains_exact_line("line")
+        # Buffered recall counts are flushed at their own boundaries, not here.
+        assert archive._conn.total_changes == before
+        assert archive.stats().recall_count == 1
+
+
+def test_metadata_and_accounting_reads_use_covering_indexes(tmp_path):
+    path = tmp_path / "formal.db"
+    with SQLiteObservationArchive(path) as archive:
+        record = archive.append("cmd", "x" * 100_000)
+        plans = {
+            "metadata": archive._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT sequence, obs_id, source_key, cmd_signature, "
+                "returncode, created_step, extra_json, tags_json, created_ns, content_sha256, "
+                "char_count, line_count, byte_count, record_sha256 FROM observations "
+                f"{archive._metadata_index} WHERE obs_id = ?",
+                (record.obs_id,),
+            ).fetchall(),
+            "accounting": archive._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*), COALESCE(MAX(sequence), -1) + 1, "
+                "COALESCE(SUM(byte_count), 0) FROM observations"
+            ).fetchall(),
+        }
+    for name, rows in plans.items():
+        assert any("COVERING INDEX" in str(row[-1]) for row in rows), (name, rows)
 
 
 def test_read_verification_detects_body_tampering(tmp_path):
@@ -381,6 +612,7 @@ def test_v1_archive_is_verified_before_integrity_metadata_upgrade(tmp_path):
 
     raw = sqlite3.connect(path)
     raw.execute("UPDATE arc_meta SET value = '1' WHERE key = 'schema_version'")
+    raw.execute("DROP INDEX idx_observations_metadata")  # v1 archives predate it
     raw.execute("ALTER TABLE observations DROP COLUMN record_sha256")
     raw.commit()
     raw.close()
@@ -403,6 +635,7 @@ def test_v1_upgrade_does_not_launder_existing_body_corruption(tmp_path):
 
     raw = sqlite3.connect(path)
     raw.execute("UPDATE arc_meta SET value = '1' WHERE key = 'schema_version'")
+    raw.execute("DROP INDEX idx_observations_metadata")  # v1 archives predate it
     raw.execute("ALTER TABLE observations DROP COLUMN record_sha256")
     raw.execute("UPDATE observations SET full_content = 'tampered body'")
     raw.commit()
@@ -475,6 +708,45 @@ def test_range_reads_are_exact_across_utf8_block_boundaries(tmp_path):
         assert archive.read_range(record.obs_id, 20_000, 20_010) == text[20_000:20_010]
 
 
+def test_read_ranges_returns_each_exact_range_and_reads_a_shared_block_once(tmp_path):
+    text = "a" * 16_380 + "é😊漢字" + "z" * 40_000  # jp-check: ignore
+    ranges = [(0, 200), (7, 7), (len(text) - 200, len(text)), (16_378, 16_390), (16_000, 16_010)]
+    with SQLiteObservationArchive(tmp_path / "formal.db") as archive:
+        obs_id = archive.append("unicode", text).obs_id
+        archive._block_index.clear_cache()
+        blocks_read = []
+        original = archive._block_index._read_block
+
+        def count_block(blob, block_obs_id, row):
+            blocks_read.append(int(row["block_index"]))
+            return original(blob, block_obs_id, row)
+
+        archive._block_index._read_block = count_block
+
+        assert archive.read_ranges(obs_id, ranges) == tuple(text[s:e] for s, e in ranges)
+        assert sorted(blocks_read) == sorted(set(blocks_read)) == [0, 1, 3]
+        assert archive.read_ranges(obs_id, []) == ()
+        assert archive.read_ranges(obs_id, [(3, 3)]) == ("",)
+        with pytest.raises(ValueError, match="exceeds"):
+            archive.read_ranges(obs_id, [(0, 1), (0, len(text) + 1)])
+        with pytest.raises(ValueError, match="0 <= start <= end"):
+            archive.read_ranges(obs_id, [(0, 1), (5, 4)])
+
+
+def test_read_ranges_falls_back_to_one_verified_body_without_block_metadata(tmp_path):
+    path = tmp_path / "formal.db"
+    with SQLiteObservationArchive(path) as archive:
+        record = archive.append("legacy-layout", "0123456789" * 10_000)
+    connection = sqlite3.connect(path)
+    connection.execute("DELETE FROM observation_body_blocks")
+    connection.execute("DELETE FROM observation_body_block_meta")
+    connection.commit()
+    connection.close()
+
+    with SQLiteObservationArchive(path, read_only=True) as archive:
+        assert archive.read_ranges(record.obs_id, [(0, 4), (99_996, 100_000)]) == ("0123", "6789")
+
+
 def test_existing_archive_range_index_is_backfilled_after_full_verification(tmp_path):
     path = tmp_path / "formal.db"
     with SQLiteObservationArchive(path) as archive:
@@ -522,6 +794,59 @@ def test_recall_metrics_are_buffered_but_visible_and_flushed(tmp_path):
         assert persisted.last_recalled == 5
 
 
+def test_recall_telemetry_never_rewrites_archived_bodies(tmp_path):
+    path = tmp_path / "formal.db"
+    wal = tmp_path / "formal.db-wal"
+    body = "2026-12-06 10:00:00 INFO request handled status=200\n" * 40_000
+    with SQLiteObservationArchive(path, body_search_index=False) as archive:
+        obs_id = archive.append("cat app.log", body).obs_id
+        # Counts 1, 2 and 3 each change how SQLite encodes the integer, which
+        # rewrote a row holding the body.
+        for step in (1, 2, 3):
+            archive.checkpoint(truncate=True)
+            archive.record_recall(obs_id, step)
+            archive.flush_recall_metrics()
+            assert wal.stat().st_size < len(body) // 20
+        assert archive.get(obs_id).n_recalls == 3
+        assert archive.stats().recall_count == 3
+
+
+def test_an_archive_from_an_earlier_version_keeps_its_recall_counts(tmp_path):
+    path = tmp_path / "formal.db"
+    with SQLiteObservationArchive(path) as archive:
+        obs_id = archive.append("cmd", "body").obs_id
+    # An earlier version kept the counts in the body's row and had no table.
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP TABLE observation_recalls")
+        connection.execute("UPDATE observations SET n_recalls = 3, last_recalled = 7")
+    with SQLiteObservationArchive(path, read_only=True) as reader:
+        assert (reader.get(obs_id).n_recalls, reader.get(obs_id).last_recalled) == (3, 7)
+        assert reader.stats().recall_count == 3
+    with SQLiteObservationArchive(path) as archive:
+        archive.record_recall(obs_id, 9)
+    with SQLiteObservationArchive(path, read_only=True) as reader:
+        record = reader.get(obs_id)
+        assert (record.n_recalls, record.last_recalled) == (4, 9)
+        assert next(reader.iter_serializable(include_bodies=False))["n_recalls"] == 4
+        assert reader.stats().recalled_observations == 1
+
+
+def test_export_with_bodies_reads_one_body_per_query(tmp_path):
+    with SQLiteObservationArchive(tmp_path / "formal.db") as archive:
+        bodies = [f"output {n}\n" * 1000 for n in range(5)]
+        for n, body in enumerate(bodies):
+            archive.append(f"cmd {n}", body)
+        statements: list[str] = []
+        archive._conn.set_trace_callback(statements.append)
+        rows = list(archive.iter_serializable(include_bodies=True, batch_size=500))
+        archive._conn.set_trace_callback(None)
+    assert [row["full_content"] for row in rows] == bodies
+    reads = [text for text in statements if "full_content" in text or "SELECT *" in text]
+    assert reads
+    assert all("WHERE sequence =" in text for text in reads)
+
+
+@requires_posix_modes
 def test_archive_permissions_do_not_depend_on_process_umask(tmp_path):
     path = tmp_path / "private" / "formal.db"
     previous = os.umask(0)
@@ -533,6 +858,7 @@ def test_archive_permissions_do_not_depend_on_process_umask(tmp_path):
     assert path.parent.stat().st_mode & 0o077 == 0
 
 
+@requires_posix_modes
 def test_archive_is_private_before_sqlite_opens_it(tmp_path, monkeypatch):
     path = tmp_path / "formal.db"
     original = sqlite3.connect
@@ -547,6 +873,7 @@ def test_archive_is_private_before_sqlite_opens_it(tmp_path, monkeypatch):
     assert observed_modes == [0o600]
 
 
+@requires_posix_modes
 def test_archive_preserves_existing_parent_mode_and_protects_sidecars(tmp_path):
     shared = tmp_path / "shared"
     shared.mkdir()

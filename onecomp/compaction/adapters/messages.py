@@ -8,7 +8,9 @@ without importing any of those SDKs.
 
 Unknown non-text blocks are represented by a short marker instead of their
 full JSON encoding.  This avoids accidentally copying base64 image payloads
-into an ARC summary.  Recent messages are returned unchanged by the compactor,
+into an ARC summary.  ARC archives text only, so the marker for an image,
+audio, video, or file block says plainly that the block was not archived and
+cannot be recalled.  Recent messages are returned unchanged by the compactor,
 so the marker is used only after a block has moved into compacted history.
 
 Copyright 2025-2026 Fujitsu Ltd.
@@ -153,7 +155,7 @@ def content_to_text(content: Any, *, max_chars: int | None = _MAX_PROJECTION_CHA
                     max_chars,
                 )
             if _is_non_text_block_type(block_type):
-                return f"[{block_type} block omitted from compacted text]"
+                return f"[{block_type} block not archived; it cannot be recalled]"
             if _is_tool_result_block(value):
                 for key in ("content", "output", "text"):
                     if key in value:
@@ -383,6 +385,19 @@ def _is_pure_tool_result(content: Any) -> bool:
     return False
 
 
+def non_text_block_types(content: Any) -> list[str]:
+    """Return the types of top-level image, audio, video, or file blocks in ``content``."""
+    blocks = content if isinstance(content, (list, tuple)) else [content]
+    found: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type") or block.get("kind")
+        if _is_non_text_block_type(block_type):
+            found.append(block_type)
+    return found
+
+
 def _is_non_text_block_type(block_type: Any) -> bool:
     if not isinstance(block_type, str):
         return False
@@ -407,6 +422,7 @@ __all__ = [
     "message_role",
     "message_fragments",
     "message_text",
+    "non_text_block_types",
     "protected_prefix_count",
     "recent_turn_start",
     "total_text_chars",

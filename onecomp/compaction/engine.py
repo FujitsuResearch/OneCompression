@@ -602,6 +602,23 @@ class ArcEngine:
             )
         self.compaction_log.append(entry)
 
+    def checkpoint(self) -> tuple[OrderedDict[str, int], int, int]:
+        """Capture the bookkeeping a budget enforcement may change.
+
+        Pass the result to :meth:`rollback` when the caller discards the
+        enforced history, so the working set still describes the history
+        the caller keeps.
+        """
+        return OrderedDict(self.in_context_obs), len(self.compaction_log), len(self.eviction_log)
+
+    def rollback(self, checkpoint: tuple[OrderedDict[str, int], int, int]) -> None:
+        """Restore the bookkeeping captured by :meth:`checkpoint`."""
+        in_context, compactions, evictions = checkpoint
+        self.in_context_obs.clear()
+        self.in_context_obs.update(in_context)
+        del self.compaction_log[compactions:]
+        del self.eviction_log[evictions:]
+
     def enforce_char_budget(self, messages: list[dict], max_chars: int) -> list[dict]:
         """Shrink ``messages`` until its total content length fits ``max_chars``.
 

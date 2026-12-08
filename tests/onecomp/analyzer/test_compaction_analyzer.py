@@ -12,6 +12,7 @@ from onecomp.analyzer.compaction import (
     visualize_run,
 )
 from onecomp.compaction import CompactionConfig, CompactionRunner
+from tests.onecomp.fixtures.file_modes import POSIX_MODES
 
 
 def _run():
@@ -62,7 +63,7 @@ def test_report_is_body_free_and_roundtrips(tmp_path):
         assert report["status"]["archive"]["path"] is None
         path = save_run_report(report, tmp_path / "run.json")
         assert load_run_report(path)["run_name"] == "formal evidence"
-        assert path.stat().st_mode & 0o077 == 0
+        assert not POSIX_MODES or path.stat().st_mode & 0o077 == 0
         assert not list(tmp_path.glob(".run.json.*.tmp"))
     finally:
         runner.close()

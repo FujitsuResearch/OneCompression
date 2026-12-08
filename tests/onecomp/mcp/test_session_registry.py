@@ -160,3 +160,69 @@ def test_waiting_lease_refreshes_expiry_from_actual_acquisition_time(monkeypatch
 
     clock[0] = 104.0
     assert registry.cleanup_expired() == 0
+
+
+def test_zero_ttl_and_capacity_mean_unlimited(monkeypatch):
+    registry = SessionRegistry()
+    clock = [0.0]
+    monkeypatch.setattr("onecomp.mcp.session_registry.time.monotonic", lambda: clock[0])
+    handles = [registry.create(object(), require_token=False) for _ in range(300)]
+    clock[0] = 10.0**9
+    assert registry.cleanup_expired() == 0
+    assert registry.get(handles[0].session_id) is not None
+    with pytest.raises(ValueError, match="non-negative"):
+        registry.create(object(), ttl_seconds=-1)
+
+
+def test_an_expired_session_is_closed_without_another_call():
+    closed = threading.Event()
+
+    class Leased:
+        def close(self):
+            closed.set()
+
+    registry = SessionRegistry()
+    handle = registry.create(Leased(), ttl_seconds=1, require_token=False)
+    assert closed.wait(timeout=10), "the expired session kept its resource open"
+    assert handle.session_id not in registry.resources
+
+
+def test_the_reaper_survives_a_resource_that_fails_to_close():
+    closed = threading.Event()
+
+    class Broken:
+        def close(self):
+            raise RuntimeError("cannot close")
+
+    class Leased:
+        def close(self):
+            closed.set()
+
+    registry = SessionRegistry()
+    registry.create(Broken(), ttl_seconds=1, require_token=False)
+    registry.create(Leased(), ttl_seconds=2, require_token=False)
+    assert closed.wait(timeout=10)
+    assert not registry.resources
+
+
+def test_a_deadline_beyond_the_platform_wait_limit_keeps_the_reaper_alive():
+    registry = SessionRegistry()
+    registry.create(Resource(), ttl_seconds=int(threading.TIMEOUT_MAX) + 1000, require_token=False)
+    timer = registry._reaper  # pylint: disable=protected-access
+    assert timer is not None and timer.interval <= threading.TIMEOUT_MAX
+    timer.join(0.2)
+    assert timer.is_alive(), "the reaper thread died instead of waiting"
+    registry.close_all()
+
+
+def test_closing_every_session_cancels_the_pending_reaper():
+    registry = SessionRegistry()
+    registry.create(Resource(), ttl_seconds=60, require_token=False)
+    timer = registry._reaper  # pylint: disable=protected-access
+    assert timer is not None
+
+    registry.close_all()
+
+    assert registry._reaper is None  # pylint: disable=protected-access
+    timer.join(1)
+    assert not timer.is_alive()

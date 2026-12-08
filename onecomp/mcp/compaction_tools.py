@@ -28,9 +28,11 @@ Copyright 2025-2026 Fujitsu Ltd.
 Author: Yuma Ichikawa
 """
 
+import functools
+import inspect
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..compaction import (
     ArcEngineConfig,
@@ -38,20 +40,44 @@ from ..compaction import (
     CompactionRunner,
     FormalArcError,
     RecallError,
-    format_citation,
 )
 from ..compaction.adapters import total_text_chars
-from ..compaction.formal import format_citation as format_formal_citation
-from .archive_sessions import ManagedArcEngine, ManagedCompactionRunner, reserve_archive
+from ..compaction.compactor import render_archived
+from ..compaction.config import user_archive_dir
+from ..compaction.formal.archive import split_logical_lines
+from ..compaction.formal.ids import (
+    MAX_HANDLE_HEX_CHARS,
+    MIN_HANDLE_HEX_CHARS,
+    is_observation_handle,
+)
+from ..compaction.formal.models import MAX_SOURCE_KEY_CHARS
+from ..compaction.recovery import RecallSyntax
+from .archive_sessions import (
+    ManagedArcEngine,
+    ManagedCompactionRunner,
+    archive_lock_path,
+    reserve_archive,
+)
 from .protocol import ToolDefinition
-from .session_registry import SessionRegistry
-
-#: Guard against unbounded growth if a client keeps opening sessions.
-_MAX_SESSIONS = 256
+from .session_registry import MAX_TENANT_CHARS, SessionRegistry
+from .session_registry import _non_negative as _non_negative_limit
+from .session_registry import validate_tenant
 
 #: Thread-safe registry and compatibility view used by existing diagnostics.
-_REGISTRY: SessionRegistry[Any] = SessionRegistry(max_sessions=_MAX_SESSIONS)
+#: Its capacity is unlimited unless the server sets ``--max-sessions``.
+_REGISTRY: SessionRegistry[Any] = SessionRegistry()
 _SESSIONS: Dict[str, Any] = _REGISTRY.resources
+
+#: What ``compaction_recall`` can do; see :func:`compaction_recall`.
+_RECALL_KINDS = ("search", "lines", "full", "meta", "chunk", "range")
+
+#: First bytes of every ARC archive file each profile writes: the SQLite
+#: database header (``formal-v1``) and the first key of a JSON-lines WAL
+#: record (``experimental-v1``).
+_ARCHIVE_SIGNATURES = {
+    "formal-v1": b"SQLite format 3\x00",
+    "experimental-v1": b'{"obs_id": "',
+}
 
 
 def _lease_engine(
@@ -79,13 +105,18 @@ def _resolve_wal_path(wal_path: Optional[str]) -> Optional[str]:
     MCP tools are callable by the model, so accepting an unrestricted path
     would let a prompt append JSON to arbitrary files writable by the server.
     Relative paths are anchored at ``ONECOMP_MCP_WAL_ROOT`` (default: the
-    server working directory), and absolute paths must remain under it.
+    private per-user directory ``~/.cache/onecomp/arc-mcp``, so archives never
+    land among the files of the directory the server was started in, and a
+    relative path names the same archive wherever it starts), and absolute
+    paths must remain under it.
     """
     if wal_path is None:
         return None
     if not isinstance(wal_path, str) or not wal_path.strip():
         raise ValueError("wal_path must be a non-empty string when provided")
-    root = Path(os.environ.get("ONECOMP_MCP_WAL_ROOT", os.getcwd())).expanduser().resolve()
+    configured = os.environ.get("ONECOMP_MCP_WAL_ROOT")
+    root = (Path(configured) if configured else user_archive_dir("arc-mcp")).expanduser()
+    root = root.resolve()
     requested = Path(wal_path).expanduser()
     resolved = (requested if requested.is_absolute() else root / requested).resolve()
     try:
@@ -94,7 +125,41 @@ def _resolve_wal_path(wal_path: Optional[str]) -> Optional[str]:
         raise ValueError(f"wal_path must stay within ONECOMP_MCP_WAL_ROOT ({root})") from exc
     if resolved.exists() and not resolved.is_file():
         raise ValueError(f"wal_path exists but is not a regular file: {resolved}")
+    if not root.exists():
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            root.chmod(0o700)
+        except OSError:
+            pass
     return str(resolved)
+
+
+def _require_arc_archive(path: str, profile: str) -> None:
+    """Refuse to resume a file this server did not write as an ARC archive.
+
+    The model chooses ``wal_path``; without this check it could point at any
+    file under the root (for example an empty ``__init__.py``) and have it
+    converted into an archive. The check runs before the archive lease, so a
+    refused path never gains a lock file beside it.
+    """
+    signature = _ARCHIVE_SIGNATURES[profile]
+    with open(path, "rb") as handle:
+        prefix = handle.read(len(signature))
+    if prefix == signature:
+        return
+    # An experimental WAL stays empty until its first record; one a session
+    # of this server started keeps its lock file beside it.
+    if profile == "experimental-v1" and not prefix and archive_lock_path(path).is_file():
+        return
+    raise ValueError(
+        f"wal_path is empty or not an ARC {profile} archive; "
+        f"choose a new path to start one: {path}"
+    )
+
+
+def set_session_limit(max_sessions: int) -> None:
+    """Cap concurrently open compaction sessions; ``0`` means unlimited."""
+    _REGISTRY.max_sessions = _non_negative_limit("max_sessions", max_sessions)
 
 
 def close_all_sessions() -> None:
@@ -102,42 +167,58 @@ def close_all_sessions() -> None:
     _REGISTRY.close_all()
 
 
+_ENGINE_DEFAULTS = ArcEngineConfig()
+
+
 def compaction_start_session(
-    keep_recent: int = 1,
-    result_max_chars: int = 500,
-    summary_max_chars: int = 24000,
-    recall_per_step: int = 2,
-    recall_budget_chars: int = 200000,
-    recall_max_chars: int = 0,
+    keep_recent: int = _ENGINE_DEFAULTS.keep_recent,
+    result_max_chars: Optional[int] = None,
+    summary_max_chars: Optional[int] = None,
+    recall_per_step: Optional[int] = None,
+    recall_budget_chars: int = _ENGINE_DEFAULTS.recall_budget_chars,
+    recall_max_chars: int = _ENGINE_DEFAULTS.recall_max_chars,
     wal_path: Optional[str] = None,
     resume_wal: bool = False,
     tenant_id: str = "default",
-    ttl_seconds: int = 3600,
+    ttl_seconds: int = 0,
     require_session_token: bool = False,
     profile: str = "experimental-v1",
-    max_recall_units: int = 4096,
-    max_archive_bytes: int = 0,
+    max_recall_units: int = CompactionConfig.max_recall_units,
+    max_archive_bytes: int = CompactionConfig.max_archive_bytes,
+    summary_key_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create an ARC compaction session and return its id.
 
     Args:
         keep_recent: Recent turn pairs kept uncompacted.
         result_max_chars: Observations at most this long stay verbatim
-            in the summary; longer ones become citations.
+            in the summary; longer ones become citations. ``None`` keeps
+            one verbatim exactly when that is no longer than its citation;
+            ``experimental-v1`` then keeps its fixed default.
         summary_max_chars: Character cap on the compaction summary
-            (0 = unbounded).
-        recall_per_step: Max recalls served per step.
+            (0 = unbounded). ``None`` bounds a ``formal-v1`` summary to one
+            page, as :class:`CompactionConfig` does, and keeps the engine's
+            bound for ``experimental-v1``.
+        recall_per_step: Recalls served between step boundaries. ``None``
+            sets no bound for ``formal-v1``, whose recalls are tool calls
+            the host's agent loop already bounds, and keeps the engine
+            default for ``experimental-v1``.
         recall_budget_chars: Total verbatim-recall chars kept in context
-            before LRU eviction (0 = no eviction).
+            before LRU eviction (0 = no eviction); ``experimental-v1`` only.
         recall_max_chars: Window cap on a single full recall
-            (0 = lossless).
+            (0 = lossless); ``experimental-v1`` only.
         wal_path: Optional server-side archive. ``formal-v1`` uses durable
             SQLite transactions; ``experimental-v1`` provides process-crash
             recovery without per-record power-loss durability.
         resume_wal: Restore observations already present in ``wal_path``
             before accepting new records.
+        max_recall_units: Most characters one ``formal-v1`` recall returns.
         max_archive_bytes: Exact UTF-8 body quota for ``formal-v1``; ``0``
             disables the core quota and delegates storage limits to deployment.
+        summary_key_path: File keeping the key under which a resumed
+            ``formal-v1`` session trusts its earlier summaries (see
+            :class:`CompactionConfig`); ``None`` keeps the key in this process.
+            The server operator sets it; clients cannot.
 
     Returns:
         ``session_id`` plus ``system_prompt_snippet`` to append to the
@@ -145,32 +226,43 @@ def compaction_start_session(
     """
     if not isinstance(resume_wal, bool):
         raise ValueError("resume_wal must be a boolean")
-    if not isinstance(tenant_id, str) or not tenant_id or len(tenant_id) > 256:
-        raise ValueError("tenant_id must be a non-empty string up to 256 characters")
-    if (
-        not isinstance(ttl_seconds, int)
-        or isinstance(ttl_seconds, bool)
-        or not 1 <= ttl_seconds <= 7 * 24 * 3600
-    ):
-        raise ValueError("ttl_seconds must be an integer between 1 and 604800")
+    validate_tenant(tenant_id)
     if not isinstance(require_session_token, bool):
         raise TypeError("require_session_token must be a boolean")
     if profile not in ("experimental-v1", "formal-v1"):
         raise ValueError("profile must be 'experimental-v1' or 'formal-v1'")
-    if profile != "formal-v1" and max_archive_bytes != 0:
-        raise ValueError("max_archive_bytes is supported only by profile='formal-v1'")
+    if profile == "formal-v1" and (
+        recall_budget_chars != _ENGINE_DEFAULTS.recall_budget_chars
+        or recall_max_chars != _ENGINE_DEFAULTS.recall_max_chars
+    ):
+        raise ValueError(
+            "recall_budget_chars and recall_max_chars are supported only by "
+            "profile='experimental-v1'"
+        )
+    if profile != "formal-v1" and (
+        max_recall_units != CompactionConfig.max_recall_units
+        or max_archive_bytes != 0
+        or summary_key_path is not None
+    ):
+        raise ValueError(
+            "max_recall_units, max_archive_bytes and summary_key_path are supported only "
+            "by profile='formal-v1'"
+        )
+    # A full registry refuses the start before it creates anything; this also
+    # closes expired sessions, so an expired session's archive lease is
+    # released and its owner can resume without waiting for the reaper.
+    _REGISTRY.check_capacity()
     resolved_wal_path = _resolve_wal_path(wal_path)
     if resume_wal and resolved_wal_path is None:
         raise ValueError("resume_wal=true requires wal_path")
     if resume_wal and resolved_wal_path is not None and not Path(resolved_wal_path).is_file():
         raise FileNotFoundError(f"compaction archive does not exist: {resolved_wal_path}")
-    if (
-        profile == "formal-v1"
-        and resolved_wal_path is not None
-        and Path(resolved_wal_path).exists()
-        and not resume_wal
-    ):
-        raise ValueError("formal archive already exists; set resume_wal=true or choose a new path")
+    if resolved_wal_path is not None and Path(resolved_wal_path).exists():
+        if not resume_wal:
+            raise ValueError(
+                "compaction archive already exists; set resume_wal=true or choose a new path"
+            )
+        _require_arc_archive(resolved_wal_path, profile)
     if profile == "formal-v1":
         session_config = CompactionConfig(
             profile="formal-v1",
@@ -181,13 +273,22 @@ def compaction_start_session(
             max_recall_units=max_recall_units,
             max_archive_bytes=max_archive_bytes,
             recalls_per_step=recall_per_step,
+            summary_key_path=summary_key_path,
         )
     else:
         session_config = ArcEngineConfig(
             keep_recent=keep_recent,
-            result_max_chars=result_max_chars,
-            summary_max_chars=summary_max_chars,
-            recall_per_step=recall_per_step,
+            result_max_chars=(
+                _ENGINE_DEFAULTS.result_max_chars if result_max_chars is None else result_max_chars
+            ),
+            summary_max_chars=(
+                _ENGINE_DEFAULTS.summary_max_chars
+                if summary_max_chars is None
+                else summary_max_chars
+            ),
+            recall_per_step=(
+                _ENGINE_DEFAULTS.recall_per_step if recall_per_step is None else recall_per_step
+            ),
             recall_budget_chars=recall_budget_chars,
             recall_max_chars=recall_max_chars,
             wal_path=resolved_wal_path,
@@ -292,14 +393,10 @@ def compaction_record_observation(
         advance_step: Advance/reset the ARC response-step counter before
             recording.  Defaults to true for backward compatibility.
     """
-    if not isinstance(command, str) or not command or len(command) > 16_384:
-        raise ValueError("command must be a non-empty string up to 16384 characters")
-    if not isinstance(content, str) or len(content) > 67_108_864:
-        raise ValueError("content must be a string up to 67108864 characters")
-    if source_key is not None and (
-        not isinstance(source_key, str) or not source_key or len(source_key) > 1024
-    ):
-        raise ValueError("source_key must be null or a non-empty string up to 1024 characters")
+    if not isinstance(command, str) or not command:
+        raise ValueError("command must be a non-empty string")
+    if not isinstance(content, str):
+        raise ValueError("content must be a string")
     if not isinstance(returncode, int) or isinstance(returncode, bool):
         raise ValueError("returncode must be an integer")
     if not isinstance(advance_step, bool):
@@ -318,31 +415,20 @@ def compaction_record_observation(
             rec = engine.record_observation(
                 command=command, content=content, returncode=returncode
             )
+        rendering, cited = render_archived(
+            rec,
+            result_max_chars=engine.config.result_max_chars,
+            citation_head_chars=engine.config.citation_head_chars,
+            citation_tail_chars=engine.config.citation_tail_chars,
+        )
         out = {
             "obs_id": rec.obs_id,
             "char_count": rec.char_count,
             "line_count": rec.line_count,
-            "will_be_cited": rec.char_count > engine.config.result_max_chars,
+            "will_be_cited": cited,
         }
-        if rec.char_count > engine.config.result_max_chars:
-            if isinstance(engine, CompactionRunner):
-                out["replacement_content"] = format_formal_citation(
-                    rec,
-                    head_chars=engine.config.citation_head_chars,
-                    tail_chars=engine.config.citation_tail_chars,
-                )
-            else:
-                out["replacement_content"] = format_citation(
-                    obs_id=rec.obs_id,
-                    cmd_signature=rec.cmd_signature,
-                    returncode=rec.returncode,
-                    line_count=rec.line_count,
-                    char_count=rec.char_count,
-                    head=rec.head,
-                    tail=rec.tail,
-                    head_chars=engine.config.citation_head_chars,
-                    tail_chars=engine.config.citation_tail_chars,
-                )
+        if cited:
+            out["replacement_content"] = rendering
         return out
 
 
@@ -374,11 +460,7 @@ def compaction_compact_messages(
     # The JSON schema is not enforced by the server; validate the shape
     # here (system boundary) so a malformed client payload gets a clear
     # error instead of an AttributeError from deep inside the compactor.
-    if (
-        not isinstance(messages, list)
-        or len(messages) > 100_000
-        or not all(isinstance(m, dict) for m in messages)
-    ):
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
         raise ValueError("messages must be a list of objects ({role, content, ...})")
     for index, message in enumerate(messages):
         role = message.get("role")
@@ -432,8 +514,8 @@ def compaction_handle_action(
         user-role observation) on success, or with ``error`` (feed back
         to the LLM) when the recall could not be served.
     """
-    if not isinstance(action, str) or len(action) > 512:
-        raise ValueError("action must be a string up to 512 characters")
+    if not isinstance(action, str):
+        raise ValueError("action must be a string")
     with _lease_engine(session_id, session_token, tenant_id) as engine:
         scratch: List[Dict[str, Any]] = []
         try:
@@ -470,6 +552,11 @@ def compaction_recall(
     range_end: Optional[int] = None,
     session_token: Optional[str] = None,
     tenant_id: str = "default",
+    text: Optional[str] = None,
+    context: int = 0,
+    ignore_case: bool = False,
+    first_line: Optional[int] = None,
+    last_line: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Recall a stored observation by id (MCP-native recall).
 
@@ -482,37 +569,60 @@ def compaction_recall(
 
     Args:
         session_id: Session from ``compaction_start_session``.
-        obs_id: The ``§<obs_id>`` handle shown in a citation (without
-            the section sign).
-        recall_kind: ``"full"`` for the verbatim body, ``"meta"`` for
-            bounded metadata, ``"chunk"`` for one deterministic chunk, or
-            ``"range"`` for an exact half-open character range.  (Named
+        obs_id: The ``§<obs_id>`` handle shown in a citation, with or
+            without the section sign, in either case.
+        recall_kind: ``"search"`` lists every line containing ``text``
+            (literal) with ``context`` lines around each match, and
+            ``"lines"`` reads ``first_line`` to ``last_line`` (default: the
+            whole output), and ``"range"`` the half-open character range
+            ``range_start`` to ``range_end``; in ``formal-v1`` sessions these
+            never refuse a long result but return what fits and end with the
+            call that continues. ``"full"`` returns the verbatim body,
+            ``"meta"`` bounded metadata, and ``"chunk"`` one deterministic
+            chunk.  (Named
             ``recall_kind``, not
             ``kind``: several agent-framework MCP clients — e.g. the
             OpenHands SDK, which reserves ``kind`` as the discriminator
             field on every dynamically generated tool-call model —
             crash if a tool parameter is literally named ``kind``.)
     """
-    if not isinstance(obs_id, str) or not 4 <= len(obs_id) <= 128:
-        raise ValueError("obs_id must be a string between 4 and 128 characters")
-    if recall_kind not in ("full", "meta", "chunk", "range"):
+    obs_id = _observation_handle(obs_id)
+    if recall_kind not in _RECALL_KINDS:
         raise ValueError(
-            'recall_kind must be "full", "meta", "chunk", or "range", ' f"got {recall_kind!r}"
+            f"recall_kind must be one of {', '.join(map(repr, _RECALL_KINDS))}, "
+            f"got {recall_kind!r}"
         )
+    if recall_kind == "range" and (
+        not isinstance(range_start, int)
+        or isinstance(range_start, bool)
+        or not isinstance(range_end, int)
+        or isinstance(range_end, bool)
+        or range_start < 0
+        or range_end < range_start
+    ):
+        raise ValueError("range recall requires 0 <= range_start <= range_end")
+    if recall_kind in ("search", "lines", "range"):
+        served = _serve_recall(
+            session_id,
+            obs_id,
+            recall_kind,
+            session_token=session_token,
+            tenant_id=tenant_id,
+            text=text,
+            context=context,
+            ignore_case=ignore_case,
+            first_line=first_line,
+            last_line=last_line,
+            chars=(range_start, range_end) if recall_kind == "range" else None,
+        )
+        # An experimental session serves exact ranges through the text protocol.
+        if served is not None:
+            return served
     if recall_kind == "chunk":
         if not isinstance(chunk_index, int) or isinstance(chunk_index, bool) or chunk_index < 0:
             raise ValueError("chunk_index must be a non-negative integer for chunk recall")
         action = f"_recall_chunk \u00a7{obs_id} {chunk_index}"
     elif recall_kind == "range":
-        if (
-            not isinstance(range_start, int)
-            or isinstance(range_start, bool)
-            or not isinstance(range_end, int)
-            or isinstance(range_end, bool)
-            or range_start < 0
-            or range_end < range_start
-        ):
-            raise ValueError("range recall requires 0 <= range_start <= range_end")
         action = f"_recall_range \u00a7{obs_id} {range_start}:{range_end}"
     else:
         verb = "_recall" if recall_kind == "full" else "_recall_meta"
@@ -532,6 +642,84 @@ def compaction_recall(
         "content": result["content"],
         "evicted_obs_ids": result.get("evicted_obs_ids", []),
     }
+
+
+def _observation_handle(obs_id: object) -> str:
+    """Return the handle ``obs_id`` names, as the recall grammar spells it.
+
+    A citation shows ``§<obs_id>``, so the section sign may be copied with
+    it. Handles are case-insensitive in the archive; the grammar is not.
+    """
+    handle = obs_id[1:] if isinstance(obs_id, str) and obs_id.startswith("§") else obs_id
+    if not is_observation_handle(handle):
+        raise ValueError(
+            f"obs_id must be the {MIN_HANDLE_HEX_CHARS}-{MAX_HANDLE_HEX_CHARS} hexadecimal "
+            "characters a citation shows after §"
+        )
+    return handle.lower()
+
+
+def _serve_recall(
+    session_id: str,
+    obs_id: str,
+    recall_kind: str,
+    *,
+    session_token: Optional[str],
+    tenant_id: str,
+    text: Optional[str],
+    context: int,
+    ignore_case: bool,
+    first_line: Optional[int],
+    last_line: Optional[int],
+    chars: Optional[tuple[int, int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Serve a search or a paged read; ``content`` ends with any continuation.
+
+    Returns ``None`` for a character range in a session without the
+    formal-v1 service, which the text protocol serves instead.
+    """
+    for name, value in (("first_line", first_line), ("last_line", last_line)):
+        if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+            raise ValueError(f"{name} must be an integer")
+    if recall_kind == "search" and (not isinstance(text, str) or not text):
+        raise ValueError("search recall requires a non-empty text")
+    lines = None
+    if recall_kind == "lines" and (first_line is not None or last_line is not None):
+        lines = (1 if first_line is None else first_line, last_line)
+    with _lease_engine(session_id, session_token, tenant_id) as engine:
+        if not isinstance(engine, CompactionRunner) or engine.service is None:
+            if chars is not None:
+                return None
+            return {"found": False, "error": f"{recall_kind} recall requires a formal-v1 session"}
+        try:
+            body, note = engine.serve_recall(
+                obs_id,
+                syntax=_mcp_syntax(obs_id),
+                grep=text if recall_kind == "search" else None,
+                lines=lines,
+                chars=chars,
+                context=context,
+                ignore_case=ignore_case,
+            )
+        except (FormalArcError, ValueError) as exc:
+            return {"found": False, "error": str(exc)}
+    separator = "" if note is None or not body or body.endswith("\n") else "\n"
+    return {
+        "found": True,
+        "obs_id": obs_id,
+        "recall_kind": recall_kind,
+        "content": body if note is None else f"{body}{separator}{note}",
+        "evicted_obs_ids": [],
+    }
+
+
+def _mcp_syntax(obs_id: str) -> RecallSyntax:
+    """Spell a continuation as the ``compaction_recall`` call that reads that part."""
+    call = f'compaction_recall(obs_id="{obs_id}", recall_kind='
+    return RecallSyntax(
+        lines=lambda first, last: f'{call}"lines", first_line={first}, last_line={last})',
+        chars=lambda start, end: f'{call}"range", range_start={start}, range_end={end})',
+    )
 
 
 def compaction_list_observations(
@@ -648,25 +836,25 @@ def compaction_verify_value(
         ``seen`` plus, when False, the most recent ``candidate_obs_ids``
         the agent could recall to find the correct value.
     """
-    if not isinstance(value, str) or not value or len(value) > 1_048_576:
-        raise ValueError("value must be a non-empty string up to 1048576 characters")
-    if prefix is not None and (not isinstance(prefix, str) or len(prefix) > 1_048_576):
-        raise ValueError("prefix must be a string up to 1048576 characters or null")
+    if not isinstance(value, str) or not value:
+        raise ValueError("value must be a non-empty string")
+    if prefix is not None and not isinstance(prefix, str):
+        raise ValueError("prefix must be a string or null")
     if match_mode not in {"substring", "exact_line"}:
         raise ValueError("match_mode must be 'substring' or 'exact_line'")
-    if obs_id is not None and (not isinstance(obs_id, str) or not 4 <= len(obs_id) <= 128):
-        raise ValueError("obs_id must be a string between 4 and 128 characters or null")
+    if obs_id is not None:
+        obs_id = _observation_handle(obs_id)
     phrase = (prefix or "") + value
     if match_mode == "exact_line" and ("\n" in phrase or "\r" in phrase):
         raise ValueError("exact_line verification requires a single-line prefix and value")
     with _lease_engine(session_id, session_token, tenant_id) as engine:
         store = _store(engine)
         if obs_id is not None:
-            record = store.get(obs_id)
-            if record is None:
+            if not store.has(obs_id):
                 raise ValueError(f"unknown observation id: §{obs_id}")
+            record = store.get(obs_id)
             if match_mode == "exact_line":
-                seen = phrase in record.full_content.splitlines()
+                seen = phrase in split_logical_lines(record.full_content)
             else:
                 seen = phrase in record.full_content
         elif match_mode == "exact_line":
@@ -688,10 +876,13 @@ def compaction_verify_value(
             )
             out["candidate_obs_ids"] = recent[::-1]
             out["hint"] = (
-                f"The value {value!r} does not appear verbatim in any of the "
-                f"{store.n_records} stored observations"
-                + (f" (checked for the exact phrase {prefix!r} + value)" if prefix else "")
-                + (f" within §{obs_id}" if obs_id else "")
+                "The value does not appear verbatim"
+                + (" after the given prefix" if prefix else "")
+                + (
+                    f" in §{obs_id}"
+                    if obs_id
+                    else f" in any of the {store.n_records} stored observations"
+                )
                 + ". Do not guess — recall the observation that contains the "
                 "answer and copy it exactly."
             )
@@ -707,9 +898,8 @@ def compaction_session_stats(
     with _lease_engine(session_id, session_token, tenant_id) as engine:
         store = _store(engine)
         if isinstance(engine, CompactionRunner):
-            events = engine.events
-            n_compactions = sum(event["kind"] == "compaction" for event in events)
-            n_recalls = sum(event["kind"] == "action" for event in events)
+            n_compactions = engine.compactions
+            n_recalls = store.stats().recall_count
             n_evictions = 0
             in_context = []
             profile = engine.profile
@@ -738,7 +928,6 @@ def compaction_session_stats(
 
 _MESSAGES_SCHEMA = {
     "type": "array",
-    "maxItems": 100000,
     "description": (
         "Provider message/item list. Supports role/content messages, OpenAI Responses "
         "items, Anthropic content blocks, and optional _obs_id tags."
@@ -756,10 +945,17 @@ _SESSION_AUTH_PROPERTIES = {
     "tenant_id": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 256,
+        "maxLength": MAX_TENANT_CHARS,
         "default": "default",
         "description": "Tenant binding selected when the session was created.",
     },
+}
+
+_OBS_ID_SCHEMA = {
+    "type": "string",
+    "minLength": MIN_HANDLE_HEX_CHARS,
+    "maxLength": 128,
+    "description": "The handle a citation shows as §<obs_id>, with or without the §.",
 }
 
 _COMPACTION_OUTPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
@@ -882,21 +1078,110 @@ def build_compaction_tools(
     *,
     require_session_token: bool = True,
     profile: str = "formal-v1",
+    tenant: Optional[str] = None,
+    summary_key_path: Optional[str] = None,
 ) -> List[ToolDefinition]:
-    """Return the ARC compaction :class:`ToolDefinition` list."""
+    """Return the ARC compaction :class:`ToolDefinition` list.
+
+    ``tenant`` pins every tool to one tenant chosen by the server operator.
+    ``tenant_id`` is otherwise a tool argument, which the model may fill in,
+    so it separates cooperating agents but is not a boundary on its own.
+    ``summary_key_path`` keeps the summary key of every ``formal-v1`` session
+    in one server-owned file, so a session resumed after a restart trusts its
+    earlier summaries.
+    """
     if not isinstance(require_session_token, bool):
         raise TypeError("require_session_token must be a boolean")
+    if tenant is not None:
+        validate_tenant(tenant, "tenant")
     if profile not in ("experimental-v1", "formal-v1"):
         raise ValueError("profile must be 'experimental-v1' or 'formal-v1'")
+    if summary_key_path is not None and profile != "formal-v1":
+        raise ValueError("summary_key_path is supported only by profile='formal-v1'")
+
+    # Settings only the other profile reads are neither offered nor accepted.
+    other_profile_settings = (
+        ("recall_budget_chars", "recall_max_chars")
+        if profile == "formal-v1"
+        else ("max_recall_units", "max_archive_bytes")
+    )
 
     def start_session(**arguments: Any) -> Dict[str, Any]:
-        arguments.pop("require_session_token", None)
-        arguments.pop("profile", None)
         return compaction_start_session(
             **arguments,
             require_session_token=require_session_token,
             profile=profile,
+            summary_key_path=summary_key_path,
         )
+
+    # The operator fixes the profile, the token requirement and the key file. The signature
+    # the servers bind arguments to leaves them out, so a call that names one
+    # is answered with invalid params instead of being overridden in silence.
+    fixed = ("require_session_token", "profile", "summary_key_path", *other_profile_settings)
+    signature = inspect.signature(compaction_start_session)
+    start_session.__signature__ = signature.replace(  # type: ignore[attr-defined]
+        parameters=[value for name, value in signature.parameters.items() if name not in fixed]
+    )
+    start_properties: Dict[str, Any] = {
+        **{
+            name: {"type": "integer", "default": getattr(_ENGINE_DEFAULTS, name)}
+            for name in ("keep_recent", "recall_budget_chars", "recall_max_chars")
+        },
+        "result_max_chars": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "default": None,
+            "description": (
+                "Observations at most this long stay verbatim in a summary; "
+                "null keeps one verbatim when that is no longer than citing "
+                f"it (experimental-v1: {_ENGINE_DEFAULTS.result_max_chars})."
+            ),
+        },
+        "summary_max_chars": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "default": None,
+            "description": (
+                "Character bound on a compaction summary, 0 for none; null bounds a "
+                "formal-v1 summary to one page and keeps the engine's bound "
+                f"({_ENGINE_DEFAULTS.summary_max_chars}) for experimental-v1."
+            ),
+        },
+        "recall_per_step": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "default": None,
+            "description": (
+                "Recalls served between step boundaries; null sets no "
+                "bound for formal-v1 sessions."
+            ),
+        },
+        "wal_path": {"type": "string", "maxLength": 4096},
+        "resume_wal": {"type": "boolean", "default": False},
+        "max_recall_units": {
+            "type": "integer",
+            "minimum": 1,
+            "default": CompactionConfig.max_recall_units,
+        },
+        "max_archive_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "default": CompactionConfig.max_archive_bytes,
+            "description": (
+                "Exact UTF-8 body quota for the formal archive; "
+                "0 leaves quota policy to the deployment."
+            ),
+        },
+        "tenant_id": _SESSION_AUTH_PROPERTIES["tenant_id"],
+        "ttl_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Idle seconds before the session closes; 0 = never.",
+        },
+    }
+    for name in other_profile_settings:
+        del start_properties[name]
 
     tools = [
         ToolDefinition(
@@ -908,40 +1193,7 @@ def build_compaction_tools(
                 "observations losslessly and replaces them with bounded "
                 "citations on compaction instead of dropping them."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "keep_recent": {"type": "integer", "default": 1},
-                    "result_max_chars": {"type": "integer", "default": 500},
-                    "summary_max_chars": {"type": "integer", "default": 24000},
-                    "recall_per_step": {"type": "integer", "default": 2},
-                    "recall_budget_chars": {"type": "integer", "default": 200000},
-                    "recall_max_chars": {"type": "integer", "default": 0},
-                    "wal_path": {"type": "string", "maxLength": 4096},
-                    "resume_wal": {"type": "boolean", "default": False},
-                    "max_recall_units": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "default": 4096,
-                    },
-                    "max_archive_bytes": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 0,
-                        "description": (
-                            "Exact UTF-8 body quota for the formal archive; "
-                            "0 leaves quota policy to the deployment."
-                        ),
-                    },
-                    "tenant_id": _SESSION_AUTH_PROPERTIES["tenant_id"],
-                    "ttl_seconds": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 604800,
-                        "default": 3600,
-                    },
-                },
-            },
+            input_schema={"type": "object", "properties": start_properties},
             handler=start_session,
         ),
         ToolDefinition(
@@ -985,14 +1237,14 @@ def build_compaction_tools(
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "minLength": 12, "maxLength": 12},
-                    "command": {"type": "string", "minLength": 1, "maxLength": 16384},
-                    "content": {"type": "string", "maxLength": 67108864},
+                    "command": {"type": "string", "minLength": 1},
+                    "content": {"type": "string"},
                     "returncode": {"type": "integer", "default": 0},
                     "advance_step": {"type": "boolean", "default": True},
                     "source_key": {
                         "type": "string",
                         "minLength": 1,
-                        "maxLength": 1024,
+                        "maxLength": MAX_SOURCE_KEY_CHARS,
                         "description": "Unique host tool-call/event identifier.",
                     },
                     **_SESSION_AUTH_PROPERTIES,
@@ -1024,17 +1276,19 @@ def build_compaction_tools(
         ToolDefinition(
             name="compaction_handle_action",
             description=(
-                "Intercept a raw LLM action string before execution. If it "
-                "is a `_recall §<id>` / `_recall_meta §<id>` command, serve "
-                "it from the lossless store (handled=true, inject content); "
-                "otherwise handled=false and the action should be executed "
-                "normally."
+                "Intercept a raw LLM action string before execution. A recall "
+                "command is served from the lossless store (handled=true, inject "
+                "content): `_recall §<id>` and `_recall_meta §<id>`, and in "
+                "formal-v1 sessions also `_recall_chunk §<id> N`, "
+                "`_recall_range §<id> START:END`, `_catalog [CURSOR [LIMIT]]` and "
+                "`_catalog find TEXT`. Anything else returns handled=false and "
+                "should be executed normally."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "minLength": 12, "maxLength": 12},
-                    "action": {"type": "string", "maxLength": 512},
+                    "action": {"type": "string"},
                     **_SESSION_AUTH_PROPERTIES,
                 },
                 "required": _session_required(require_session_token, "action"),
@@ -1044,22 +1298,29 @@ def build_compaction_tools(
         ToolDefinition(
             name="compaction_recall",
             description=(
-                "Recall a previously observed output by its §<obs_id> "
-                "citation handle. recall_kind='full' re-injects the verbatim "
-                "body; recall_kind='meta' returns only the bounded metadata "
-                "preview. Use when a citation in the conversation summary "
-                "points to content you need to read again."
+                "Read back, exactly, an output a §<obs_id> citation names. To find "
+                "something, use recall_kind='search' with text: one call returns every "
+                "matching line with its number. To read, use recall_kind='lines' with "
+                "first_line and last_line (or 'range' with range_start and range_end for "
+                "characters); a long read is paged and ends with the call that continues "
+                "it. recall_kind='full' returns the verbatim body when it "
+                "fits one recall; 'meta' returns only the bounded metadata preview."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "minLength": 12, "maxLength": 12},
-                    "obs_id": {"type": "string", "minLength": 4, "maxLength": 128},
+                    "obs_id": _OBS_ID_SCHEMA,
                     "recall_kind": {
                         "type": "string",
-                        "enum": ["full", "meta", "chunk", "range"],
+                        "enum": list(_RECALL_KINDS),
                         "default": "full",
                     },
+                    "text": {"type": "string", "minLength": 1},
+                    "context": {"type": "integer", "minimum": 0, "default": 0},
+                    "ignore_case": {"type": "boolean", "default": False},
+                    "first_line": {"type": "integer", "minimum": 1},
+                    "last_line": {"type": "integer", "minimum": 1},
                     "chunk_index": {"type": "integer", "minimum": 0},
                     "range_start": {"type": "integer", "minimum": 0},
                     "range_end": {"type": "integer", "minimum": 0},
@@ -1092,7 +1353,8 @@ def build_compaction_tools(
                         "maxLength": 200,
                         "description": (
                             "Optional case-insensitive substring of the original "
-                            "command/path used to find a bare or omitted handle."
+                            "command/path used to find a bare or omitted handle; "
+                            "formal-v1 sessions also match handles and tags."
                         ),
                     },
                     **_SESSION_AUTH_PROPERTIES,
@@ -1115,14 +1377,14 @@ def build_compaction_tools(
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "minLength": 12, "maxLength": 12},
-                    "value": {"type": "string", "maxLength": 1048576},
-                    "prefix": {"type": "string", "maxLength": 1048576},
+                    "value": {"type": "string", "minLength": 1},
+                    "prefix": {"type": "string"},
                     "match_mode": {
                         "type": "string",
                         "enum": ["substring", "exact_line"],
                         "default": "substring",
                     },
-                    "obs_id": {"type": "string", "minLength": 4, "maxLength": 128},
+                    "obs_id": _OBS_ID_SCHEMA,
                     **_SESSION_AUTH_PROPERTIES,
                 },
                 "required": _session_required(require_session_token, "value"),
@@ -1148,4 +1410,27 @@ def build_compaction_tools(
     ]
     for tool in tools:
         tool.output_schema = _COMPACTION_OUTPUT_SCHEMAS[tool.name]
+        properties = tool.input_schema["properties"]
+        if tenant is not None and "tenant_id" in properties:
+            properties["tenant_id"] = {
+                **properties["tenant_id"],
+                "enum": [tenant],
+                "default": tenant,
+            }
+            tool.handler = _pinned_to(tenant, tool.handler)
     return tools
+
+
+def _pinned_to(tenant: str, handler: Callable[..., Any]) -> Callable[..., Any]:
+    """Serve ``handler`` for the server's tenant; a call naming another is refused."""
+
+    # ``wraps`` keeps the handler's signature visible, so the servers still
+    # answer malformed arguments with invalid-params errors.
+    @functools.wraps(handler)
+    def pinned(**arguments: Any) -> Any:
+        requested = arguments.pop("tenant_id", tenant)
+        if requested != tenant:
+            raise PermissionError(f"this server serves tenant {tenant!r} only")
+        return handler(**arguments, tenant_id=tenant)
+
+    return pinned

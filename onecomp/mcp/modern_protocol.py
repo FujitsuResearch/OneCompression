@@ -15,7 +15,7 @@ import inspect
 import json
 import sys
 from logging import getLogger
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from ..__version__ import __version__
 from .protocol import (
@@ -26,6 +26,8 @@ from .protocol import (
     PARSE_ERROR,
     SERVER_NAME,
     ToolDefinition,
+    serve_lines,
+    valid_request_id,
 )
 
 MODERN_PROTOCOL_VERSION = "2026-07-28"
@@ -71,12 +73,7 @@ class ModernMCPServer:
 
     def serve_forever(self) -> None:
         """Process newline-delimited JSON-RPC until the input closes."""
-        for line in self._reader:
-            if not line.strip():
-                continue
-            response = self.handle_line(line)
-            if response is not None:
-                self._send(response)
+        serve_lines(self, self._reader, self._writer)
 
     def handle_line(self, line: str) -> Optional[Dict[str, Any]]:
         try:
@@ -86,8 +83,10 @@ class ModernMCPServer:
         if not isinstance(message, dict):
             return _error_response(None, INVALID_REQUEST, "Invalid request")
         if message.get("jsonrpc") != "2.0":
+            if "id" not in message:
+                return None
             return _error_response(
-                None,
+                message["id"] if valid_request_id(message["id"], allow_null=False) else None,
                 INVALID_REQUEST,
                 "Invalid request: jsonrpc must be '2.0'",
             )
@@ -96,7 +95,7 @@ class ModernMCPServer:
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Handle one self-contained request without retaining client state."""
         has_id = "id" in message
-        if has_id and not _valid_request_id(message["id"]):
+        if has_id and not valid_request_id(message["id"], allow_null=False):
             return _error_response(None, INVALID_REQUEST, "Invalid request id")
         method = message.get("method")
         if not isinstance(method, str):
@@ -204,7 +203,9 @@ class ModernMCPServer:
             raise _InvalidParams(f"invalid arguments for tool {name}: {exc}") from exc
         try:
             value = tool.handler(**arguments)
-            serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            serialized = json.dumps(
+                value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
         except Exception as exc:  # pylint: disable=broad-except
             logger.exception("Modern MCP tool %s failed", name)
             return {
@@ -249,17 +250,14 @@ class ModernMCPServer:
             raise _InvalidParams("invalid or expired tools/list cursor")
         return offset
 
-    def _send(self, response: Dict[str, Any]) -> None:
-        self._writer.write(json.dumps(response, ensure_ascii=False) + "\n")
-        self._writer.flush()
-
 
 class CompatibleMCPServer:
     """Route each stdio request to modern or legacy protocol semantics.
 
     A modern request is identified by ``server/discover`` or the required
-    protocol-version metadata. Requests without either marker retain initialized
-    legacy behavior for existing clients.
+    protocol-version metadata. Requests without either marker, and batches,
+    which the modern protocol does not have, retain initialized legacy
+    behavior for existing clients.
     """
 
     def __init__(self, reader=None, writer=None, tools=None) -> None:
@@ -271,19 +269,15 @@ class CompatibleMCPServer:
         self._modern = ModernMCPServer(tools=tools)
 
     def serve_forever(self) -> None:
-        for line in self._reader:
-            if not line.strip():
-                continue
-            response = self.handle_line(line)
-            if response is not None:
-                self._writer.write(json.dumps(response, ensure_ascii=False) + "\n")
-                self._writer.flush()
+        serve_lines(self, self._reader, self._writer)
 
-    def handle_line(self, line: str) -> Optional[Dict[str, Any]]:
+    def handle_line(self, line: str) -> Union[Dict[str, Any], List[Dict[str, Any]], None]:
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
             return self._modern.handle_line(line)
+        if isinstance(message, list):
+            return self._legacy.handle_line(line)
         if not isinstance(message, dict):
             return self._modern.handle_line(line)
         params = message.get("params")
@@ -334,10 +328,6 @@ def _complete_result() -> Dict[str, Any]:
             }
         },
     }
-
-
-def _valid_request_id(value: Any) -> bool:
-    return isinstance(value, (str, int, float)) and not isinstance(value, bool)
 
 
 class _InvalidParams(ValueError):

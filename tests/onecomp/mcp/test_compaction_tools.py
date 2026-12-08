@@ -1,13 +1,17 @@
 """Tests for onecomp.mcp.compaction_tools (ARC over MCP)."""
 
-import fcntl
+import inspect
 import io
 import json
 import os
+import re
+import sys
 
 import pytest
 
+from onecomp.compaction.formal.ids import MAX_HANDLE_HEX_CHARS
 from onecomp.mcp import compaction_tools as ct
+from onecomp.mcp.archive_sessions import _try_lock, _unlock
 from onecomp.mcp.compaction_tools import build_compaction_tools
 from onecomp.mcp.protocol import MCPServer
 from onecomp.mcp.tools import build_tools
@@ -71,11 +75,17 @@ def test_close_session_frees_and_unknown_id_raises():
         ct.compaction_session_stats(sid)
 
 
-def test_session_limit():
-    for _ in range(ct._MAX_SESSIONS):
+def test_session_limit_is_unlimited_unless_configured():
+    for _ in range(3):
         _start()
-    with pytest.raises(ValueError, match="Session limit"):
+    ct.set_session_limit(4)
+    try:
         _start()
+        with pytest.raises(ValueError, match="Session limit"):
+            _start()
+    finally:
+        ct.set_session_limit(0)
+    _start()
 
 
 def test_wal_path_is_confined_to_configured_root(tmp_path, monkeypatch):
@@ -87,6 +97,173 @@ def test_wal_path_is_confined_to_configured_root(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="ONECOMP_MCP_WAL_ROOT"):
         ct.compaction_start_session(wal_path="../escape.wal")
+
+
+def test_wal_root_defaults_to_a_private_per_user_directory(tmp_path, monkeypatch):
+    monkeypatch.delenv("ONECOMP_MCP_WAL_ROOT", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    sid = ct.compaction_start_session(profile="formal-v1", wal_path="agent.sqlite3")["session_id"]
+    ct.compaction_close_session(sid)
+
+    root = tmp_path / "home" / ".cache" / "onecomp" / "arc-mcp"
+    assert (root / "agent.sqlite3").is_file()
+    assert not (tmp_path / "agent.sqlite3").exists()
+    if sys.platform != "win32":
+        assert root.stat().st_mode & 0o077 == 0
+
+
+def test_start_session_schema_states_the_defaults_it_applies():
+    [tool] = [t for t in build_compaction_tools() if t.name == "compaction_start_session"]
+    parameters = inspect.signature(ct.compaction_start_session).parameters
+    for name, spec in tool.input_schema["properties"].items():
+        if "default" in spec:
+            assert spec["default"] == parameters[name].default, name
+
+
+@pytest.mark.parametrize("profile", ["formal-v1", "experimental-v1"])
+def test_a_server_offers_exactly_the_start_settings_its_profile_reads(profile):
+    [tool] = [
+        t for t in build_compaction_tools(profile=profile) if t.name == "compaction_start_session"
+    ]
+    accepted = inspect.signature(tool.handler).parameters
+    assert set(tool.input_schema["properties"]) == set(accepted)
+    other = (
+        {"recall_budget_chars", "recall_max_chars"}
+        if profile == "formal-v1"
+        else {"max_recall_units", "max_archive_bytes"}
+    )
+    assert other.isdisjoint(accepted)
+    assert {"profile", "require_session_token", "summary_key_path"}.isdisjoint(accepted)
+
+
+@pytest.mark.parametrize("tenant", [None, "team-a"])
+def test_a_start_naming_a_setting_the_server_fixed_is_invalid_params(tenant):
+    server = MCPServer(io.StringIO(), io.StringIO(), tools=build_compaction_tools(tenant=tenant))
+    for arguments in (
+        {"profile": "experimental-v1"},
+        {"require_session_token": False},
+        {"recall_budget_chars": 5},
+        {"summary_key_path": "summary.key"},
+    ):
+        response = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "compaction_start_session", "arguments": arguments},
+            }
+        )
+        assert response["error"]["code"] == -32602, arguments
+    assert not ct._SESSIONS
+
+
+def test_a_setting_only_the_other_profile_reads_is_refused():
+    with pytest.raises(ValueError, match="experimental-v1"):
+        ct.compaction_start_session(profile="formal-v1", recall_budget_chars=5)
+    with pytest.raises(ValueError, match="experimental-v1"):
+        ct.compaction_start_session(profile="formal-v1", recall_max_chars=5)
+    with pytest.raises(ValueError, match="formal-v1"):
+        ct.compaction_start_session(max_recall_units=5)
+    assert not ct._SESSIONS
+
+
+def test_a_summary_is_one_page_in_formal_sessions_and_keeps_the_engine_bound_otherwise():
+    formal = ct.compaction_start_session(profile="formal-v1")["session_id"]
+    config = ct._SESSIONS[formal].config
+    assert config.summary_limit == config.inline_max_chars
+    experimental = _start()
+    assert ct._SESSIONS[experimental].config.summary_max_chars == (
+        ct.ArcEngineConfig().summary_max_chars
+    )
+    bounded = ct.compaction_start_session(profile="formal-v1", summary_max_chars=0)["session_id"]
+    assert ct._SESSIONS[bounded].config.summary_limit == 0
+
+
+def test_the_operator_keeps_every_formal_session_summary_key_in_one_file(tmp_path):
+    key_path = str(tmp_path / "summary.key")
+    with pytest.raises(ValueError, match="formal-v1"):
+        build_compaction_tools(profile="experimental-v1", summary_key_path=key_path)
+    with pytest.raises(ValueError, match="formal-v1"):
+        ct.compaction_start_session(summary_key_path=key_path)
+    tools = {tool.name: tool for tool in build_compaction_tools(summary_key_path=key_path)}
+    session_id = tools["compaction_start_session"].handler()["session_id"]
+    assert ct._SESSIONS[session_id].config.summary_key_path == key_path
+
+
+def test_a_full_server_refuses_a_start_before_creating_its_archive(tmp_path, monkeypatch):
+    monkeypatch.setenv("ONECOMP_MCP_WAL_ROOT", str(tmp_path))
+    ct.set_session_limit(1)
+    try:
+        first = ct.compaction_start_session(profile="formal-v1")["session_id"]
+        with pytest.raises(ValueError, match="Session limit"):
+            ct.compaction_start_session(profile="formal-v1", wal_path="second.sqlite3")
+        assert not os.listdir(tmp_path)
+        ct.compaction_close_session(first)
+        ct.compaction_start_session(profile="formal-v1", wal_path="second.sqlite3")
+    finally:
+        ct.set_session_limit(0)
+
+
+def test_session_stats_count_recalls_and_not_other_actions():
+    sid = ct.compaction_start_session(profile="formal-v1")["session_id"]
+    obs_id = ct.compaction_record_observation(sid, command="cat x", content="line\n" * 10)[
+        "obs_id"
+    ]
+    assert "content" in ct.compaction_handle_action(sid, "_catalog")
+    assert ct.compaction_recall(sid, obs_id)["found"]
+    assert ct.compaction_recall(sid, obs_id, recall_kind="search", text="line")["found"]
+    assert ct.compaction_session_stats(sid)["n_recalls"] == 2
+
+
+def test_formal_recalls_are_tool_calls_with_no_per_step_bound_by_default():
+    formal = ct.compaction_start_session(profile="formal-v1")["session_id"]
+    obs_id = ct.compaction_record_observation(formal, command="cat x", content="z" * 900)["obs_id"]
+    assert all(ct.compaction_recall(formal, obs_id)["found"] for _ in range(5))
+
+    compatible = _start()
+    obs_id = ct.compaction_record_observation(compatible, command="cat x", content="z" * 900)[
+        "obs_id"
+    ]
+    served = [ct.compaction_recall(compatible, obs_id)["found"] for _ in range(5)]
+    assert served == [True] * ct.ArcEngineConfig().recall_per_step + [False] * (
+        5 - ct.ArcEngineConfig().recall_per_step
+    )
+
+
+def test_a_pinned_server_refuses_calls_that_name_another_tenant():
+    tools = {tool.name: tool for tool in build_compaction_tools(tenant="team-a")}
+    started = tools["compaction_start_session"].handler()
+    assert started["tenant_id"] == "team-a"
+    stats = tools["compaction_session_stats"].handler(
+        session_id=started["session_id"], session_token=started["session_token"]
+    )
+    assert stats["n_observations"] == 0
+    with pytest.raises(PermissionError, match="team-a"):
+        tools["compaction_session_stats"].handler(
+            session_id=started["session_id"],
+            session_token=started["session_token"],
+            tenant_id="team-b",
+        )
+    with pytest.raises(PermissionError):
+        tools["compaction_start_session"].handler(tenant_id="team-b")
+    assert tools["compaction_close_session"].input_schema["properties"]["tenant_id"]["enum"] == [
+        "team-a"
+    ]
+
+
+def test_a_pinned_server_still_reports_invalid_arguments_as_invalid_params():
+    server = MCPServer(io.StringIO(), io.StringIO(), tools=build_compaction_tools(tenant="team-a"))
+    response = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "compaction_recall", "arguments": {"obs_idd": "deadbeef"}},
+        }
+    )
+    assert response["error"]["code"] == -32602
 
 
 def test_close_all_sessions_flushes_wals(tmp_path, monkeypatch):
@@ -268,7 +445,7 @@ def test_persistent_session_rejects_archive_locked_by_another_process(tmp_path, 
     lock_path = tmp_path / "external.sqlite3.onecomp.lock"
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _try_lock(descriptor)
         with pytest.raises(ValueError, match="another compaction process"):
             ct.compaction_start_session(
                 profile="formal-v1",
@@ -276,7 +453,7 @@ def test_persistent_session_rejects_archive_locked_by_another_process(tmp_path, 
             )
         assert not (tmp_path / "external.sqlite3").exists()
     finally:
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        _unlock(descriptor)
         os.close(descriptor)
 
 
@@ -300,6 +477,7 @@ def test_default_mcp_builder_is_formal_authenticated_and_bounded():
         assert started["auth_required"] is True
         recall_schema = tools["compaction_recall"].input_schema
         assert "session_token" in recall_schema["required"]
+        # The longest handle a citation can show, with its section sign.
         assert recall_schema["properties"]["obs_id"]["maxLength"] == 128
         list_schema = tools["compaction_list_observations"].input_schema
         assert list_schema["properties"]["query"]["maxLength"] == 200
@@ -337,6 +515,88 @@ def test_formal_mcp_native_chunk_and_range_recall():
     )
     assert chunk["found"] is True and chunk["content"] == "89abcdef"
     assert exact_range["content"] == "3456"
+
+
+def test_formal_mcp_search_and_paged_lines_name_the_call_that_continues():
+    started = ct.compaction_start_session(
+        profile="formal-v1", max_recall_units=1024, recall_per_step=10
+    )
+    sid = started["session_id"]
+    body = "".join(f"{n:03d} row\n" for n in range(1, 151))
+    obs_id = ct.compaction_record_observation(
+        sid, command="cat rows", content=body, source_key="rows"
+    )["obs_id"].lower()
+    found = ct.compaction_recall(sid, obs_id, recall_kind="search", text="042 row")
+    assert (found["found"], found["recall_kind"], found["content"]) == (
+        True,
+        "search",
+        "42:042 row\n",
+    )
+
+    first = ct.compaction_recall(sid, obs_id, recall_kind="lines")
+    assert len(first["content"]) <= 1024
+    text, _, note = first["content"].partition("[onecomp ARC] Printed")
+    follow = re.search(
+        r'compaction_recall\(obs_id="(\w+)", recall_kind="lines", '
+        r"first_line=(\d+), last_line=(\d+)\)$",
+        note,
+    )
+    assert follow and follow[1] == obs_id
+    rest = ct.compaction_recall(
+        sid, obs_id, recall_kind="lines", first_line=int(follow[2]), last_line=int(follow[3])
+    )
+    assert text + rest["content"] == body
+
+    legacy = ct.compaction_start_session(profile="experimental-v1")["session_id"]
+    refused = ct.compaction_recall(legacy, "deadbeef", recall_kind="search", text="x")
+    assert refused["found"] is False and "formal-v1" in refused["error"]
+
+
+def _read_by_following_the_notes(sid, obs_id, call):
+    """Read as a client does: print each page and make the call its note names."""
+    pieces = []
+    for _ in range(10_000):
+        served = ct.compaction_recall(sid, obs_id, **call)
+        assert served["found"] is True, served
+        assert len(served["content"]) <= 1024
+        text, _, note = served["content"].partition("[onecomp ARC] Printed")
+        if not note:
+            return "".join([*pieces, text])
+        # A page cut inside a line ends with a line break before its note;
+        # the note states which characters the page holds.
+        chars = re.match(r" characters (\d+)-(\d+) ", note)
+        pieces.append(text[: int(chars[2]) - int(chars[1])] if chars else text)
+        lines = re.search(r'"lines", first_line=(\d+), last_line=(\d+)\)$', note)
+        span = re.search(r'"range", range_start=(\d+), range_end=(\d+)\)$', note)
+        assert lines or span, note
+        call = (
+            {"recall_kind": "lines", "first_line": int(lines[1]), "last_line": int(lines[2])}
+            if lines
+            else {"recall_kind": "range", "range_start": int(span[1]), "range_end": int(span[2])}
+        )
+    raise AssertionError("the notes never reached the end")
+
+
+def test_a_line_longer_than_a_page_is_read_to_its_end_by_following_the_notes():
+    sid = ct.compaction_start_session(profile="formal-v1", max_recall_units=1024)["session_id"]
+    body = '{"rows":[' + ",".join(f'{{"id":{n},"v":"x{n}"}}' for n in range(600)) + "]}\n"
+    obs_id = ct.compaction_record_observation(sid, command="cat min.json", content=body)[
+        "obs_id"
+    ].lower()
+
+    assert _read_by_following_the_notes(sid, obs_id, {"recall_kind": "lines"}) == body
+
+
+@pytest.mark.parametrize("end", [5050, 5080])  # the end of line 50; inside line 51
+def test_a_character_range_read_stops_at_the_requested_end(end):
+    sid = ct.compaction_start_session(profile="formal-v1", max_recall_units=1024)["session_id"]
+    body = "".join(f"{n:04d} " + "y" * 95 + "\n" for n in range(200))
+    obs_id = ct.compaction_record_observation(sid, command="cat log", content=body)[
+        "obs_id"
+    ].lower()
+
+    call = {"recall_kind": "range", "range_start": 0, "range_end": end}
+    assert _read_by_following_the_notes(sid, obs_id, call) == body[:end]
 
 
 def test_formal_mcp_exposes_and_enforces_archive_quota():
@@ -385,6 +645,17 @@ def test_record_flags_long_observations():
     assert short["will_be_cited"] is False
     assert long["will_be_cited"] is True
     assert long["char_count"] == 5000
+
+
+def test_a_formal_session_cites_only_outputs_its_citation_shortens():
+    sid = ct.compaction_start_session(profile="formal-v1")["session_id"]
+    medium = ct.compaction_record_observation(sid, command="cat medium", content="m" * 550)
+    long = ct.compaction_record_observation(sid, command="cat big", content="y" * 5000)
+    assert medium["will_be_cited"] is False
+    assert "replacement_content" not in medium
+    assert long["will_be_cited"] is True
+    assert len(long["replacement_content"]) < 5000
+    assert "<recovery>" in long["replacement_content"]
 
 
 def test_parallel_observations_can_share_one_explicit_step():
@@ -488,6 +759,37 @@ def test_handle_action_passthrough_and_errors():
     assert unknown["found"] is False and "Unknown observation id" in unknown["error"]
 
 
+@pytest.mark.parametrize("profile", ["formal-v1", "experimental-v1"])
+def test_a_handle_is_accepted_as_a_citation_shows_it(profile):
+    sid = ct.compaction_start_session(profile=profile, recall_per_step=10)["session_id"]
+    obs_id = ct.compaction_record_observation(sid, command="cat x", content="BODY")["obs_id"]
+    for handle in (obs_id, f"§{obs_id}", f"§{obs_id.upper()}"):
+        recalled = ct.compaction_recall(sid, handle)
+        assert recalled["found"] and recalled["obs_id"] == obs_id
+        verified = ct.compaction_verify_value(sid, "BODY", obs_id=handle)
+        assert verified["seen"] and verified["obs_id"] == obs_id
+    for invalid in ("§§" + obs_id, "§", "x" * 4, "a" * (MAX_HANDLE_HEX_CHARS + 1)):
+        with pytest.raises(ValueError, match="hexadecimal"):
+            ct.compaction_recall(sid, invalid)
+        with pytest.raises(ValueError, match="hexadecimal"):
+            ct.compaction_verify_value(sid, "BODY", obs_id=invalid)
+    with pytest.raises(ValueError) as raised:
+        ct.compaction_recall(sid, "z" * 1_000)
+    assert "zzzz" not in str(raised.value)
+    with pytest.raises(ValueError, match="unknown observation id"):
+        ct.compaction_verify_value(sid, "BODY", obs_id="deadbeef")
+
+
+@pytest.mark.parametrize("profile", ["formal-v1", "experimental-v1"])
+def test_the_server_leaves_size_limits_to_the_archive(profile):
+    sid = ct.compaction_start_session(profile=profile)["session_id"]
+    command = "cat <<'EOF'\n" + "x" * 20_000 + "\nEOF"
+    recorded = ct.compaction_record_observation(sid, command=command, content="BODY")
+    assert ct.compaction_recall(sid, recorded["obs_id"])["found"]
+    assert ct.compaction_handle_action(sid, "echo " + "y" * 1_000) == {"handled": False}
+    assert ct.compaction_verify_value(sid, "Z" * 2_000_000)["seen"] is False
+
+
 def test_recall_kind_validation():
     sid = _start()
     with pytest.raises(ValueError, match="recall_kind must be"):
@@ -516,6 +818,8 @@ def test_verify_value_guard():
         is True
     )
     assert ct.compaction_verify_value(sid, "REAL", match_mode="exact_line")["seen"] is False
+    long_miss = ct.compaction_verify_value(sid, "GUESS-" + "v" * 10_000, prefix="key: ")
+    assert "GUESS" not in long_miss["hint"] and "key: " not in long_miss["hint"]
     with pytest.raises(ValueError, match="match_mode"):
         ct.compaction_verify_value(sid, "TR-REAL42", match_mode="regex")
 
