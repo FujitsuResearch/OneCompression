@@ -97,7 +97,7 @@ nav:
       - CPU Inference (llama.cpp / GGUF): user-guide/cpu-inference.md
       - GGUF Export: user-guide/gguf-export.md
       - Evaluation: user-guide/evaluation.md
-      - Reasoning Compression (Experimental): user-guide/reasoning-compression.md
+      - Reasoning Compression: user-guide/reasoning-compression.md
       - Examples: user-guide/examples.md
   - Algorithms:
       - Overview: algorithms/overview.md

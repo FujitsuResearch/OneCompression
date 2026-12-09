@@ -226,7 +226,7 @@ def test_oversized_range_is_rejected_from_metadata_before_reading(tmp_path, monk
             service.recall_range(record.obs_id, 100, 5000)
 
 
-@pytest.mark.parametrize("content", ["", "é", "0123456789", "行" * 450])
+@pytest.mark.parametrize("content", ["", "é", "0123456789", "\u884c" * 450])
 @pytest.mark.parametrize("head,tail", [(0, 0), (0, 5), (5, 0), (3, 3), (200, 200), (600, 600)])
 def test_a_metadata_citation_reads_only_the_windows_it_previews(tmp_path, content, head, tail):
     with SQLiteObservationArchive(tmp_path / "arc.sqlite3") as archive:

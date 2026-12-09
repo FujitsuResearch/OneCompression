@@ -1,6 +1,6 @@
 # Reasoning Compression
 
-Runtime reasoning-length control (experimental). Usage and policies are
+Runtime reasoning-length control. Usage and policies are
 described in the [Reasoning Compression user guide](../user-guide/reasoning-compression.md).
 
 ## Configuration and request state
