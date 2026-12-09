@@ -1,5 +1,12 @@
 # Change log
 
+## [v1.5.0(WIP)+lab/jointq-qep-benchmark] 2026-11-27
+
+### Evaluation
+
+- Added a [QEP benchmark](benchmark/qep/) for symmetric GPTQ and
+  JointQ.
+
 ## [v1.5.0(WIP)+feature/jointq-qep] 2026-11-16
 
 ### Features
