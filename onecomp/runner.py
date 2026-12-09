@@ -2399,6 +2399,16 @@ class Runner:
 
         orig_model_config_for_restore = model.config
 
+        # LLaDA uses a legacy list, but Transformers 5 saving expects a dict
+        # even when tie_word_embeddings=False. This does not tie the weights.
+        if (
+            isinstance(getattr(model, "_tied_weights_keys", None), list)
+            and not model.config.tie_word_embeddings
+        ):
+            model._tied_weights_keys = {
+                "lm_head.weight": "model.word_embeddings.weight"
+            }
+
         try:
             save_state_dict = self._prepare_model_for_quantized_save(
                 model,
