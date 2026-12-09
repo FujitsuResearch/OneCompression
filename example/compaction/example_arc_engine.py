@@ -70,8 +70,7 @@ def main():
                 f"({len(outcome.message['content'])} chars re-injected)"
             )
             if "SECRET=" in outcome.message["content"]:
-                secret = outcome.message["content"].split("SECRET=")[1].split()[0]
-                print(f"           -> found SECRET: {secret}")
+                print("           -> marker found in recalled observation")
                 break
             continue
 
