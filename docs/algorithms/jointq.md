@@ -88,6 +88,29 @@ disable this fallback.
   [QEP with JointQ](qep.md#jointq) for the recommended configuration and the
   distinction between JointQ regularization and QEP damping.
 
+#### Recommended per-layer settings
+
+For JointQ **without QEP**, use the column matching your bit-width and group
+size as a starting point for `regularization_lambda_by_layer`. These presets
+come from `benchmark/jointq_benchmark/main/quant_benchmark.py`; they are not
+applied automatically. Per-channel quantization uses `group_size=None`.
+
+| Module suffix | 4-bit, group size 128 | 4-bit, per-channel | 3-bit, group size 128 | 3-bit, per-channel |
+|---------------|----------------------:|-------------------:|----------------------:|-------------------:|
+| `self_attn.q_proj` | 0.0 | 0.0 | 0.01 | 0.15 |
+| `self_attn.k_proj` | 0.0 | 0.0 | 0.01 | 0.15 |
+| `self_attn.v_proj` | 0.01 | 0.15 | 0.01 | 0.15 |
+| `self_attn.o_proj` | 0.0 | 0.0 | 0.0 | 0.15 |
+| `mlp.gate_proj` | 0.01 | 0.15 | 0.01 | 0.15 |
+| `mlp.up_proj` | 0.01 | 0.15 | 0.01 | 0.15 |
+| `mlp.down_proj` | 0.0 | 0.01 | 0.0 | 0.01 |
+
+For all four presets, leave `regularization_lambda=None`,
+`regularization_mode="diagonal"`, and `regularization_gamma=0.5` at their
+defaults. Keep `regularization_retry_lambda=0.01` and
+`regularization_retry_threshold=0.2`: a `0.0` entry starts without
+regularization but can still trigger the fallback retry.
+
 ## Parameters
 
 | Parameter               | Type           | Description                                                | Default  |
@@ -139,8 +162,7 @@ jointq = JointQ(
 
 ### With per-layer regularization
 
-Use `regularization_lambda_by_layer` when attention and MLP projections need
-different regularization strengths:
+This example applies the [recommended 4-bit, group size 128 settings](#recommended-per-layer-settings):
 
 ```python
 jointq = JointQ(
@@ -149,11 +171,11 @@ jointq = JointQ(
     regularization_lambda_by_layer={
         "self_attn.q_proj": 0.0,
         "self_attn.k_proj": 0.0,
-        "self_attn.v_proj": 0.0,
+        "self_attn.v_proj": 0.01,
         "self_attn.o_proj": 0.0,
-        "mlp.gate_proj": 0.05,
-        "mlp.up_proj": 0.05,
-        "mlp.down_proj": 0.01,
+        "mlp.gate_proj": 0.01,
+        "mlp.up_proj": 0.01,
+        "mlp.down_proj": 0.0,
     },
 )
 ```
