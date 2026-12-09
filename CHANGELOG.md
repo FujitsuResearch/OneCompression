@@ -112,6 +112,9 @@
 
 ### Bug Fixes
 
+- Prevented a `TypeError` during quantized model evaluation when GemLite 0.5.x
+  runs with Triton 3.8 or later. OneComp falls back to the PyTorch implementation
+  for that combination. The lockfile selects GemLite 0.6.0.post2 where supported.
 - ARC hooks, recall and the MCP server read and write UTF-8 on Windows, recall output is
   byte-exact, the MCP archive lease works without `fcntl`, and `run` resolves `.cmd`
   programs and ends whole process trees on timeout. A batch-file program runs through

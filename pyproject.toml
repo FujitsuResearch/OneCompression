@@ -29,6 +29,8 @@ dependencies = [
     "lm-eval",
     "primefac",
     "scipy",
+    "packaging",
+    # GemLite 0.6+ requires Triton >= 3.6, which older CUDA extras cannot use.
     "gemlite>=0.5.1,<0.6.0; sys_platform == 'darwin'",
     "gemlite>=0.5.1; sys_platform != 'darwin'",
     "hqq>=0.2.8",
