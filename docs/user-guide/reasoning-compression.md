@@ -1,4 +1,4 @@
-# Reasoning Compression (Experimental)
+# Reasoning Compression
 
 `onecomp.reasoning` shortens the *thinking* phase of reasoning models such as
 Qwen3 at inference time. It is training-free and opt-in: with the default

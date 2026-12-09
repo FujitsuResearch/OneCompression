@@ -643,6 +643,7 @@ def test_recall_notes_reach_the_host_as_utf8_lines(tmp_path):
     # Without these, Python writes stderr in the locale code page (cp932 on
     # Japanese Windows) with CRLF line ends.
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    missing_text = "\u5b58\u5728\u3057\u306a\u3044"
     completed = subprocess.run(
         [
             sys.executable,
@@ -650,13 +651,13 @@ def test_recall_notes_reach_the_host_as_utf8_lines(tmp_path):
             "onecomp.compaction.adapters.hooks",
             "recall",
             *arguments[len(_launcher()) :],
-            "--grep=存在しない",
+            f"--grep={missing_text}",
         ],
         capture_output=True,
         env=env,
         check=True,
     )
-    assert completed.stderr == f"{MARK} No line contains '存在しない'.\n".encode("utf-8")
+    assert completed.stderr == f"{MARK} No line contains '{missing_text}'.\n".encode("utf-8")
 
 
 def test_recall_output_is_never_archived_again_even_when_not_recognised(tmp_path, capsys):

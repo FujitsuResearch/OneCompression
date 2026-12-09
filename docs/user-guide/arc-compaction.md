@@ -5,6 +5,8 @@ large tool results in an exact, addressable archive. The production
 `formal-v1` profile is dependency-free and can run independently of model
 quantization, distillation, or a GPU.
 
+For the method, see Dang et al. (2026), [Addressable Recall Compaction for Long Context-Window Control in AI Agents](https://arxiv.org/abs/2607.25066).
+
 ## Install
 
 ARC uses only the Python standard library. `pip install onecomp` also installs the

@@ -47,6 +47,8 @@ Full documentation is available at **[https://FujitsuResearch.github.io/OneCompr
 - **Web Dashboard (HPC)**: A browser-based dashboard for launching quantization jobs, deploying models, and validating chat-based inference in HPC environments. See [dashboard/README.md](dashboard/README.md) for details.
 - **GGUF Export & Hugging Face Hub Integration**: Convert models to the GGUF v3 format (F16) for llama.cpp/Ollama with a dependency-free built-in writer, generate model cards with quantization recipes and evaluation results, and push save directories to the Hugging Face Hub. Supports Llama (SentencePiece or Llama-3-style BPE) and Qwen2 (BPE) architectures, including multi-EOS stop-token mapping. See the [GGUF Export guide](https://FujitsuResearch.github.io/OneCompression/user-guide/gguf-export/).
 - **OpenVINO Export**: Export supported OneComp GPTQ 4-bit text-generation checkpoints to OpenVINO IR using an isolated, dependency-locked OpenVINO 2026.3.1 environment and conversion example. Checkpoint metadata is normalized in a temporary copy without modifying the source. See the [OpenVINO export guide](envs/openvino/README.md).
+- **Addressable Recall Compaction (ARC)**: Replace long tool outputs in an agent's history with compact references. The agent can search the original output in SQLite and retrieve exact lines without reloading the entire result. See [Agent Context Compaction](#agent-context-compaction).
+- **Reasoning Compression**: Set a reasoning token budget per request or use a stopping policy to decide when the model should move from reasoning to its final answer. Disabled by default; see the [reasoning compression guide](docs/user-guide/reasoning-compression.md) for Transformers and vLLM support.
 - (TBD)
 
 ## 🤖 Supported Models
@@ -347,8 +349,8 @@ See [`notebook/README.md`](./notebook/README.md) for local setup, or the
 | Context Compaction | [example_arc_engine.py](./example/compaction/example_arc_engine.py) | Minimal LLM-free agent loop with exact observation recall |
 | | [example_claude_agent_sdk.py](./example/compaction/example_claude_agent_sdk.py) | Claude Agent SDK application whose long shell results are archived and searched (`with_arc`) |
 | | [example_openhands_condenser.py](./example/compaction/example_openhands_condenser.py) | OpenHands SDK agent with the ARC condenser and its recall tools |
-| Reasoning Compression | [example_reasoning_compression.py](./example/example_reasoning_compression.py) | Compare none / fixed / prompt_budget / ThinkBrake / DEER / stability reasoning policies with the Transformers reference backend (experimental) |
-| | [example_reasoning_vllm_inference.py](./example/vllm_inference/example_reasoning_vllm_inference.py) | Per-request reasoning compression policies in a vLLM batch (experimental) |
+| Reasoning Compression | [example_reasoning_compression.py](./example/example_reasoning_compression.py) | Compare none / fixed / prompt_budget / ThinkBrake / DEER / stability reasoning policies with the Transformers reference backend |
+| | [example_reasoning_vllm_inference.py](./example/vllm_inference/example_reasoning_vllm_inference.py) | Per-request reasoning compression policies in a vLLM batch |
 
 ## 🔌 vLLM Inference
 
@@ -471,5 +473,19 @@ url={https://arxiv.org/abs/2512.01546}
       archivePrefix={arXiv},
       primaryClass={cs.LG},
       url={https://arxiv.org/abs/2611.20384},
+}
+```
+
+[ARC (Addressable Recall Compaction)](https://arxiv.org/abs/2607.25066):
+
+```bibtex
+@misc{dang2026addressablerecallcompactionlong,
+      title={Addressable Recall Compaction for Long Context-Window Control in AI Agents},
+      author={Thang Dang and Yuma Ichikawa and Sakina Fatima and Koichi Shirahata},
+      year={2026},
+      eprint={2607.25066},
+      archivePrefix={arXiv},
+      primaryClass={cs.AI},
+      url={https://arxiv.org/abs/2607.25066},
 }
 ```

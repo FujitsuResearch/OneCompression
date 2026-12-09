@@ -6,6 +6,8 @@ build/
 models
 .github/prompts/
 .vscode/
+.agents/
+.codex/
 .cursor/rules/benchmark-directory.mdc
 .cursor/rules/example-workflow.mdc
 .cursor/rules/merge-request-review.mdc
@@ -33,6 +35,8 @@ tests/onecomp/quantizer/jointq/data/model_layers_0_self_attn_k_proj.pth
 .uv-sync.done
 .uv-sync-vllm.lock
 .uv-sync-vllm.done
+.uv-sync-openhands.lock
+.venv-openhands/
 .uv-sync-cpu-llamacpp.lock
 .uv-sync-cpu-llamacpp.done
 .venv-vllm/
