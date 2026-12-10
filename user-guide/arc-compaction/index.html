@@ -1,0 +1,3451 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Open-source Python library for post-training quantization of Large Language Models">
+      
+      
+      
+        <link rel="canonical" href="https://FujitsuResearch.github.io/OneCompression/user-guide/arc-compaction/">
+      
+      
+        <link rel="prev" href="../cli/">
+      
+      
+        <link rel="next" href="../mcp-server/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
+    
+    
+      
+        <title>Context Compaction - Fujitsu One Compression</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.ec1eaa64.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#addressable-context-compaction" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Fujitsu One Compression" class="md-header__button md-logo" aria-label="Fujitsu One Compression" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Fujitsu One Compression
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Context Compaction
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/FujitsuResearch/OneCompression" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    FujitsuResearch/OneCompression
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../getting-started/installation/" class="md-tabs__link">
+          
+  
+  
+  Getting Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../basic-usage/" class="md-tabs__link">
+          
+  
+  
+  User Guide
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../algorithms/overview/" class="md-tabs__link">
+          
+  
+  
+  Algorithms
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../design/compaction-architecture/" class="md-tabs__link">
+          
+  
+  
+  Design
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../reasoning-compression/design/" class="md-tabs__link">
+          
+  
+  
+  Reasoning Compression
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../api/" class="md-tabs__link">
+          
+  
+  
+  API Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../contributing/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Contributing
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../changelog/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Changelog
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Fujitsu One Compression" class="md-nav__button md-logo" aria-label="Fujitsu One Compression" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Fujitsu One Compression
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/FujitsuResearch/OneCompression" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    FujitsuResearch/OneCompression
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick Start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/tutorial-notebook/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tutorial Notebook
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Guide
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Guide
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../basic-usage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Basic Usage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mps/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS / MPS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Context Compaction
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Context Compaction
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#install" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Install
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quick-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quick start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#exact-recovery" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exact recovery
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#guard-the-final-provider-request" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Guard the final provider request
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#standalone-cli" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Standalone CLI
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#agent-host-integration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Agent-host integration
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Agent-host integration">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-command-setup-for-claude-code-and-codex" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One-command setup for Claude Code and Codex
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-the-model-sees" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What the model sees
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#why-does-arc-recall-fail-with-sigbus-on-a-cluster-login-node" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why does ARC recall fail with SIGBUS on a cluster login node?
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#claude-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Claude Code
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#claude-agent-sdk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Claude Agent SDK
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#codex" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Codex
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#opencode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        OpenCode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openhands-sdk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        OpenHands SDK
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#mcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MCP
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#single-run-evidence" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Single-run evidence
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#guarantees-and-qualification-boundary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Guarantees and qualification boundary
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp-server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pre-process/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Pre-Process (Rotation)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../post-process/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Post-Process (Global PTQ / Block-wise PTQ / Router Fine-Tuning / LoRA SFT)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../vllm-inference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    vLLM Inference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gptoss/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    GPT-OSS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cpu-inference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CPU Inference (llama.cpp / GGUF)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gguf-export/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    GGUF Export
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../evaluation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Evaluation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reasoning-compression/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reasoning Compression
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../examples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Algorithms
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Algorithms
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/overview/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/qep/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    QEP (Quantization Error Propagation)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/lpcd/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    LPCD (Layer-Projected Coordinate Descent)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/gptq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    GPTQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/dbf/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DBF (Double Binary Factorization)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/mdbf/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MDBF (Multi-Envelope Double Binary Factorization)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/rtn/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    RTN (Round-To-Nearest)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/autobit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoBit (Mixed-Precision ILP)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../algorithms/jointq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    JointQ (Joint Optimization)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Design
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../design/compaction-architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Formal Compaction Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reasoning Compression
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reasoning Compression
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reasoning-compression/design/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reasoning-compression/runtime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runtime and vLLM Integration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reasoning-compression/papers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sources
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    API Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/runner/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Runner
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/model_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ModelConfig
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/calibration_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CalibrationConfig
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/qep_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    QEPConfig
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/lpcd_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    LPCDConfig
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_7_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7_7" id="__nav_7_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quantizers
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_7_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Quantizers
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantizers/base/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Base Classes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantizers/autobit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoBit
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantizers/gptq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    GPTQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantizers/dbf/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DBF
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantizers/mdbf/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MDBF
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantizers/rtn/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    RTN
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantizers/jointq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    JointQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantizers/onebit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OneBit
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/quantized_model_loader/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    QuantizedModelLoader
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/pre_process/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Pre-Process
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/post_process/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Post-Process
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/eval/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Evaluation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/reasoning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reasoning Compression
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/utilities/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Utilities
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/compaction/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compaction
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../changelog/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#install" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Install
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quick-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quick start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#exact-recovery" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exact recovery
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#guard-the-final-provider-request" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Guard the final provider request
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#standalone-cli" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Standalone CLI
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#agent-host-integration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Agent-host integration
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Agent-host integration">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-command-setup-for-claude-code-and-codex" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One-command setup for Claude Code and Codex
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-the-model-sees" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What the model sees
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#why-does-arc-recall-fail-with-sigbus-on-a-cluster-login-node" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why does ARC recall fail with SIGBUS on a cluster login node?
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#claude-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Claude Code
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#claude-agent-sdk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Claude Agent SDK
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#codex" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Codex
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#opencode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        OpenCode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openhands-sdk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        OpenHands SDK
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#mcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MCP
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#single-run-evidence" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Single-run evidence
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#guarantees-and-qualification-boundary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Guarantees and qualification boundary
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="addressable-context-compaction">Addressable context compaction<a class="headerlink" href="#addressable-context-compaction" title="Permanent link">&para;</a></h1>
+<p><code>onecomp.compaction</code> reduces an agent's model-visible history while preserving
+large tool results in an exact, addressable archive. The production
+<code>formal-v1</code> profile is dependency-free and can run independently of model
+quantization, distillation, or a GPU.</p>
+<p>For the method, see Dang et al. (2026), <a href="https://arxiv.org/abs/2607.25066">Addressable Recall Compaction for Long Context-Window Control in AI Agents</a>.</p>
+<h2 id="install">Install<a class="headerlink" href="#install" title="Permanent link">&para;</a></h2>
+<p>ARC uses only the Python standard library. <code>pip install onecomp</code> also installs the
+quantization stack (PyTorch, Transformers and their dependencies); for ARC alone, give it
+an environment of its own and install the package without them:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>python<span class="w"> </span>-m<span class="w"> </span>venv<span class="w"> </span>~/.onecomp-arc
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>~/.onecomp-arc/bin/pip<span class="w"> </span>install<span class="w"> </span>--no-deps<span class="w"> </span>onecomp<span class="w">      </span><span class="c1"># Windows: ~/.onecomp-arc/Scripts/pip</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>~/.onecomp-arc/bin/onecomp-arc<span class="w"> </span>install<span class="w"> </span>--host<span class="w"> </span>claude<span class="w">  </span><span class="c1"># or --host codex</span>
+</span></code></pre></div>
+<p>The installed hook and every citation name the recall program by its absolute path, so
+this environment does not need to be on <code>PATH</code>. Install <code>claude-agent-sdk</code> or
+<code>openhands-sdk</code> into it for those adapters, and run <code>onecomp-mcp --compaction-only</code> from
+it for the MCP tools.</p>
+<h2 id="quick-start">Quick start<a class="headerlink" href="#quick-start" title="Permanent link">&para;</a></h2>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">onecomp</span><span class="w"> </span><span class="kn">import</span> <span class="n">CompactionConfig</span><span class="p">,</span> <span class="n">CompactionRunner</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">config</span> <span class="o">=</span> <span class="n">CompactionConfig</span><span class="o">.</span><span class="n">persistent</span><span class="p">(</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="s2">&quot;.onecomp/compaction&quot;</span><span class="p">,</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="n">keep_recent</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">max_recall_units</span><span class="o">=</span><span class="mi">2_048</span><span class="p">,</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="p">)</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="k">with</span> <span class="n">CompactionRunner</span><span class="p">(</span><span class="n">config</span><span class="p">)</span> <span class="k">as</span> <span class="n">compactor</span><span class="p">:</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="n">record</span> <span class="o">=</span> <span class="n">compactor</span><span class="o">.</span><span class="n">record_observation</span><span class="p">(</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>        <span class="n">command</span><span class="o">=</span><span class="s2">&quot;pytest -q&quot;</span><span class="p">,</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>        <span class="n">content</span><span class="o">=</span><span class="n">large_test_output</span><span class="p">,</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>        <span class="n">source_key</span><span class="o">=</span><span class="s2">&quot;tool-call-0182&quot;</span><span class="p">,</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>        <span class="n">returncode</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>        <span class="n">tags</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;test&quot;</span><span class="p">],</span>
+</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>    <span class="p">)</span>
+</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a>    <span class="n">messages</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">compactor</span><span class="o">.</span><span class="n">make_observation_message</span><span class="p">(</span><span class="n">record</span><span class="p">))</span>
+</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a>    <span class="n">messages</span><span class="p">[:]</span> <span class="o">=</span> <span class="n">compactor</span><span class="o">.</span><span class="n">enforce_char_budget</span><span class="p">(</span><span class="n">messages</span><span class="p">,</span> <span class="mi">24_000</span><span class="p">)</span>
+</span><span id="__span-1-19"><a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a>
+</span><span id="__span-1-20"><a id="__codelineno-1-20" name="__codelineno-1-20" href="#__codelineno-1-20"></a>    <span class="c1"># Use the host tokenizer when a character envelope is not authoritative.</span>
+</span><span id="__span-1-21"><a id="__codelineno-1-21" name="__codelineno-1-21" href="#__codelineno-1-21"></a>    <span class="n">messages</span><span class="p">[:]</span> <span class="o">=</span> <span class="n">compactor</span><span class="o">.</span><span class="n">enforce_token_budget</span><span class="p">(</span><span class="n">messages</span><span class="p">,</span> <span class="mi">6_000</span><span class="p">,</span> <span class="n">count_message_tokens</span><span class="p">)</span>
+</span></code></pre></div>
+<p><code>make_observation_message(record, rendered=...)</code> accepts a templated wrapper
+only when it contains the complete archived body. If a framework intentionally
+shows a different representation, pass <code>trusted_rendering=True</code>; recall still
+returns the exact archived body. OneComp records this distinction in private
+message metadata and removes it before provider dispatch.</p>
+<p><code>source_key</code> is the host's tool-call or event identifier. A retry with the same
+key and identical data returns the same observation ID. Reusing the key with
+different data fails. Two different calls receive different IDs even when
+their command and output are byte-for-byte identical. If the host does not
+provide a stable occurrence identifier, omit <code>source_key</code>: OneComp preserves
+each call as a distinct occurrence instead of guessing that equal content is a
+retry.</p>
+<h2 id="exact-recovery">Exact recovery<a class="headerlink" href="#exact-recovery" title="Permanent link">&para;</a></h2>
+<p>The model-facing grammar is deliberately strict:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>_catalog [start|cursor] [limit]
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>_catalog find &lt;command-or-tag&gt;
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>_recall_meta §&lt;id&gt;
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>_recall §&lt;id&gt;
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>_recall_chunk §&lt;id&gt; &lt;index&gt;
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>_recall_range §&lt;id&gt; &lt;start&gt;:&lt;end&gt;
+</span></code></pre></div>
+<p>A full recall that cannot fit <code>max_recall_units</code> is rejected. The caller must
+use deterministic chunks or a half-open character range. Adjacent chunks
+reconstruct the original Unicode string exactly; each catalog row carries the
+body SHA-256 without exposing the body.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">response</span> <span class="o">=</span> <span class="n">compactor</span><span class="o">.</span><span class="n">handle_action</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;_recall_chunk §</span><span class="si">{</span><span class="n">record</span><span class="o">.</span><span class="n">obs_id</span><span class="si">}</span><span class="s2"> 0&quot;</span><span class="p">)</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">assert</span> <span class="n">response</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">response</span><span class="o">.</span><span class="n">exact</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="nb">print</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">body</span><span class="p">)</span>
+</span></code></pre></div>
+<p>The model action above uses persistent character ranges. The separate host API
+for token-ID chunks is scoped to the exact codec version, special-token policy,
+and <code>max_tokens</code> used for that call; its numeric chunk indices are not durable
+across a codec-profile change. Exact token reconstruction concatenates all
+<code>token_ids</code> in span order and decodes once. Do not concatenate independently
+decoded per-chunk preview text.</p>
+<p>Previews inside citations are explicitly non-authoritative. Copy exact values
+only from a successful recall. <code>citation_head_chars</code> and
+<code>citation_tail_chars</code> independently bound the two previews; short bodies are
+shown once rather than duplicated where those windows overlap. A citation reads
+only these windows from the archive, so citing a large body does not load it.</p>
+<p>A compaction summary keeps an old result verbatim when that is no longer than
+citing it, and cites it otherwise; set <code>result_max_chars</code> to keep results up to
+a fixed length instead. How to recover cited outputs is stated once, after the
+summary's header, not in every citation. A summary holds only history the model
+has read, so it is at most one page, <code>inline_max_chars</code>, unless
+<code>summary_max_chars</code> sets another bound (<code>0</code> for none). A summary cut to fit
+lists its older outputs one per line by handle and command (<code>§&lt;id&gt; pytest -q</code>),
+keeping the newest; it counts the handles that still do not fit, and <code>_catalog</code>
+finds them.</p>
+<p>Formal archives maintain an exact-filtered SQLite trigram index when the local
+SQLite build provides FTS5. Progress checks and body-substring lookups use the
+index for literals of at least three characters and retain a literal scan
+fallback, so acceleration does not change exact match semantics.</p>
+<p>Exact range and default character-chunk recalls use a sparse block index of
+UTF-8 byte offsets and per-block hashes. The canonical body remains stored once;
+only overlapping blocks are read and verified. Archives created before this
+index are verified and backfilled transparently on first partial recall.
+Persistent MCP sessions also hold a non-blocking OS lease beside the archive,
+preventing two local server processes from sharing one session's recall state.
+<code>max_archive_bytes</code> limits canonical UTF-8 body bytes, not SQLite pages, indexes,
+WAL sidecars, or filesystem allocation. Deployments that require a hard disk
+ceiling must additionally enforce a filesystem/volume quota and retention policy.
+An archive waits for another process's lock, or for readers that keep a
+checkpoint busy, for as long as they hold on; <code>timeout_seconds</code> on
+<code>SQLiteObservationArchive</code> and <code>read_archive</code> sets a deadline instead, after which
+the operation raises <code>ArchiveBusy</code>.</p>
+<h2 id="guard-the-final-provider-request">Guard the final provider request<a class="headerlink" href="#guard-the-final-provider-request" title="Permanent link">&para;</a></h2>
+<p>Compacting an intermediate list is not enough to prove a context bound. Tool
+schemas, role wrappers, images, and provider serialization can add tokens. Put
+the authoritative counter at the final dispatch boundary:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">onecomp.compaction.adapters</span><span class="w"> </span><span class="kn">import</span> <span class="n">GuardedProviderAdapter</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">adapter</span> <span class="o">=</span> <span class="n">GuardedProviderAdapter</span><span class="p">(</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>    <span class="n">compactor</span><span class="p">,</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>    <span class="n">count_request</span><span class="o">=</span><span class="n">provider_token_counter</span><span class="p">,</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="p">)</span>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="n">result</span> <span class="o">=</span> <span class="n">adapter</span><span class="o">.</span><span class="n">dispatch</span><span class="p">(</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>    <span class="p">{</span><span class="s2">&quot;model&quot;</span><span class="p">:</span> <span class="n">model_name</span><span class="p">,</span> <span class="s2">&quot;messages&quot;</span><span class="p">:</span> <span class="n">messages</span><span class="p">,</span> <span class="s2">&quot;tools&quot;</span><span class="p">:</span> <span class="n">tools</span><span class="p">},</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>    <span class="n">provider_client</span><span class="p">,</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>    <span class="n">compact_to_chars</span><span class="o">=</span><span class="mi">24_000</span><span class="p">,</span>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a><span class="p">)</span>
+</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>
+</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="n">audit</span> <span class="o">=</span> <span class="n">adapter</span><span class="o">.</span><span class="n">audit</span><span class="p">()</span>
+</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="k">assert</span> <span class="n">audit</span><span class="o">.</span><span class="n">checked_requests</span> <span class="o">==</span> <span class="n">audit</span><span class="o">.</span><span class="n">dispatched_requests</span>
+</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="k">assert</span> <span class="n">audit</span><span class="o">.</span><span class="n">dispatch_failures</span> <span class="o">==</span> <span class="mi">0</span>
+</span></code></pre></div>
+<p>Configure <code>context_window</code>, <code>completion_reserve</code>, and a conservative
+<code>serialization_margin</code> in <code>CompactionConfig</code>. An oversized final request is
+rejected before the provider function is called. The adapter also replaces the
+host-owned transcript only after that final request passes the guard. A rejected
+candidate leaves the source transcript unchanged. Retaining only a compacted
+copy while leaving a successfully dispatched private history untouched is not
+supported.</p>
+<h2 id="standalone-cli">Standalone CLI<a class="headerlink" href="#standalone-cli" title="Permanent link">&para;</a></h2>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>init
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="c1"># Agent-safe command boundary: short output passes through, verbose output is archived.</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>run<span class="w"> </span>--<span class="w"> </span>pytest<span class="w"> </span>-q
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>record<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="w">  </span>--command<span class="w"> </span><span class="s2">&quot;pytest -q&quot;</span><span class="w"> </span>--content-file<span class="w"> </span>test-output.txt<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="w">  </span>--source-key<span class="w"> </span>tool-call-0182<span class="w"> </span>--tag<span class="w"> </span><span class="nb">test</span>
+</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>
+</span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>catalog<span class="w"> </span>--query<span class="w"> </span>pytest
+</span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>recall<span class="w"> </span>OBS_ID
+</span><span id="__span-5-12"><a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>recall<span class="w"> </span>OBS_ID<span class="w"> </span>--grep<span class="w"> </span>FAILED
+</span><span id="__span-5-13"><a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>recall<span class="w"> </span>OBS_ID<span class="w"> </span>--lines<span class="w"> </span><span class="m">120</span>:160
+</span><span id="__span-5-14"><a id="__codelineno-5-14" name="__codelineno-5-14" href="#__codelineno-5-14"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>recall<span class="w"> </span>OBS_ID<span class="w"> </span>--kind<span class="w"> </span>chunk<span class="w"> </span>--chunk-index<span class="w"> </span><span class="m">0</span>
+</span><span id="__span-5-15"><a id="__codelineno-5-15" name="__codelineno-5-15" href="#__codelineno-5-15"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>doctor
+</span></code></pre></div>
+<p>Exact full/chunk/range bodies are written directly to stdout for lossless shell
+redirection. <code>export</code> omits bodies and free-form host extras unless
+<code>--include-bodies</code> is explicitly supplied. File exports and legacy migrations
+stream bounded batches instead of materializing every archived body at once.
+Body-free is not secret-free: command signatures, source identifiers, tags,
+paths, and hashes remain metadata and may still be sensitive. Apply a
+deployment-specific command/metadata redaction policy before sharing exports.</p>
+<p><code>run</code> executes an argv list without a shell. It preserves the child exit status
+and combines stdout/stderr in execution order. Long UTF-8 output becomes a
+bounded citation only after its archive transaction commits. Archive failure,
+non-UTF-8 output, or output above <code>--max-output-bytes</code> fails open and returns the
+original bytes. Interactive terminals stream command progress to stderr while
+keeping stdout reserved for the final citation. Use <code>--tee</code> to enable this in
+CI, or <code>--no-tee</code> to keep stderr quiet. After <code>--max-output-bytes</code> is crossed,
+the original stream is forwarded immediately without growing the temporary
+capture. Use <code>onecomp-arc guide --host codex</code> to print concise project
+instructions for a coding agent. <code>--config</code> is accepted before or after the
+subcommand. Configuration and redacted export files use private, atomic writes;
+an existing destination is not overwritten unless the corresponding force
+option is explicit.</p>
+<p>Use <code>export --output export.json --force</code> to replace an existing export file.
+Without <code>--force</code>, existing output is preserved even if another writer creates
+the destination during export. Config and archive files, including SQLite
+sidecars, cannot be export destinations even with <code>--force</code>.</p>
+<p><code>init --durability full</code> is the default and fsyncs body transactions. Select
+<code>--durability normal</code> only when higher ingestion throughput is worth relaxing
+power-loss durability; SQLite transaction and process-crash recovery remain.
+Recall counters are telemetry rather than recovery data. They are stored apart
+from the bodies, so recording a recall never rewrites one, and are flushed in a
+batch at status, report, export, and clean close boundaries.</p>
+<p>To migrate the earlier JSONL format without changing old citations:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>migrate<span class="w"> </span>old.wal<span class="w"> </span>--dry-run
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>migrate<span class="w"> </span>old.wal
+</span></code></pre></div>
+<p>For a WAL that may move or grow, supply a stable identity:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>migrate<span class="w"> </span>old.wal<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span>--migration-id<span class="w"> </span>my-agent-session
+</span></code></pre></div>
+<p>The migration API exposes the same value as <code>migration_id</code>. Re-running an
+import with the same identity imports only newly appended line occurrences;
+its report counts the rows it found from the earlier run as <code>already_present</code>.
+Several WALs of one session can go into one archive: a legacy id that already
+names an output with the same command and content keeps naming it, and
+<code>aliases_registered</code> counts only the ids the import added. A legacy id that
+names an output with other content is refused. A strict import that refuses a
+line leaves the archive as it was. A dry run makes the import's own checks
+without writing, including a line that changed since an earlier run, a legacy
+id another observation already holds, and the body quota, so it returns the
+report the import would return.
+Formal archives also verify immutable record metadata, body hashes, occurrence
+IDs, sequence counters, and byte counters when reopened.</p>
+<h2 id="agent-host-integration">Agent-host integration<a class="headerlink" href="#agent-host-integration" title="Permanent link">&para;</a></h2>
+<h3 id="one-command-setup-for-claude-code-and-codex">One-command setup for Claude Code and Codex<a class="headerlink" href="#one-command-setup-for-claude-code-and-codex" title="Permanent link">&para;</a></h3>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>onecomp-arc<span class="w"> </span>install<span class="w"> </span>--host<span class="w"> </span>claude<span class="w">            </span><span class="c1"># ~/.claude/settings.json</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>onecomp-arc<span class="w"> </span>install<span class="w"> </span>--host<span class="w"> </span>codex<span class="w">             </span><span class="c1"># ~/.codex/hooks.json and rules/</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>onecomp-arc<span class="w"> </span>install<span class="w"> </span>--host<span class="w"> </span>claude<span class="w"> </span>--scope<span class="w"> </span>project<span class="w"> </span>--dry-run
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>onecomp-arc<span class="w"> </span>install<span class="w"> </span>--host<span class="w"> </span>codex<span class="w"> </span>--inline-max-chars<span class="w"> </span><span class="m">12000</span>
+</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a>onecomp-arc<span class="w"> </span>uninstall<span class="w"> </span>--host<span class="w"> </span>claude
+</span></code></pre></div>
+<p><code>install</code> merges one <code>PostToolUse</code> entry into the host's settings and leaves
+every other setting and hook unchanged. Running it again updates that entry in
+place, and <code>uninstall</code> removes only what <code>install</code> added. The hook is addressed
+by the absolute path of this environment's <code>onecomp-arc-hook</code>, so it does not
+depend on the host's <code>PATH</code>. The hook's own options (<code>install --help</code> lists
+them; they may also follow <code>--</code>) are written into its command and validated
+before anything is written. <code>--scope project</code> writes Claude Code's
+uncommitted <code>.claude/settings.local.json</code> or the project's <code>.codex/hooks.json</code>.
+<code>CLAUDE_CONFIG_DIR</code> and <code>CODEX_HOME</code> are honored. The report names the host
+version it found and warns about anything that would stop replacement from
+working.</p>
+<p>The recall command only reads an archive, so <code>install</code> also allows it: Claude
+Code permission rules for the Bash and PowerShell tools, and a Codex execpolicy
+rule. The agent can then recover output in a session whose other commands need
+approval.</p>
+<h3 id="what-the-model-sees">What the model sees<a class="headerlink" href="#what-the-model-sees" title="Permanent link">&para;</a></h3>
+<p>A shell result of at most <code>inline_max_chars</code> characters (default 8,000) passes
+through unchanged. Agents usually bound the output they ask for (<code>tail</code>,
+<code>head -n</code>, a test runner's summary), and such outputs measured 3,000 to 7,000
+characters in practice, while unbounded dumps ran from 12,000 to 143,000. A
+longer result is committed to a per-session SQLite archive and then replaced by
+an exact excerpt:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>[onecomp ARC] Output archived exactly: 250 lines, 22,817 characters. Shown: lines 1-2 and 250.
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>08b803cf32ceb2ae6a772c62d5da42757a897d44 Python 3.11 cleanups (#3921)
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>34e513b402804d0ab489b586ab3d7eb90a261bda Drop `Sentinel.__copy__` and `__deepcopy__`, test its `object()` values
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a>[onecomp ARC] … lines 3-249 omitted …
+</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>0baa8db07736fc7ad3d3eed97d4c73b0059c63e1 Document ctx.params bypass with test and doc
+</span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a>[onecomp ARC] Search every line: /venv/bin/onecomp-arc-recall --session-id=6f1c --obs-id=0000000000007cf80143123374b1 --grep=&#39;TEXT&#39; (add --context=N for N lines around each match, --ignore-case to ignore case)
+</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a>[onecomp ARC] Read the omitted part (22,548 characters, at least 3 calls): /venv/bin/onecomp-arc-recall --session-id=6f1c --obs-id=0000000000007cf80143123374b1 --lines=3:249
+</span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a>[onecomp ARC] Run these commands as written. Each call prints at most 8,000 characters and says how to continue.
+</span></code></pre></div>
+<p>The lines shown are copied from the output, so the model can use them as they
+are. <code>--grep</code> prints <code>LINE:TEXT</code> rows for a literal match (with <code>--context=N</code>,
+neighbouring rows use <code>LINE-TEXT</code>). It is offered first because it usually
+answers in one short call, while reading the omitted part page by page brings
+the whole output back into context, so a read longer than one page states its
+size and the fewest calls it takes. A part that fits one page is printed whole
+in one call. A longer read stops at a line boundary and names the command for
+the next page on stderr; only such a page leaves room for that note, so a
+recall's own output is never long enough to be archived again. A replacement
+that would not be shorter than the original is skipped. Commands are rendered
+for the shell that ran the tool (POSIX shells, including Git Bash on Windows,
+or PowerShell); on Windows the folders of a path with spaces are given in their
+8.3 short form so that it needs no quotes, while the program keeps its own name.</p>
+<p><code>inline_max_chars</code> is distinct from <code>result_max_chars</code>, which decides how old
+tool results appear when <code>CompactionRunner</code> compacts a history (see
+<a href="#exact-recovery">Exact recovery</a>) and which <code>init --result-max-chars</code> sets. In
+1.5.0 <code>--result-max-chars</code> was the arrival threshold; hook commands and plugins
+written then still pass it, so the hook and <code>plugin</code> accept it as another name
+for <code>--inline-max-chars</code>.</p>
+<p>Archives live in <code>--hook-root</code>, else <code>ONECOMP_ARC_HOOK_ROOT</code>, else
+<code>~/.cache/onecomp/arc-hooks</code>. A hook root or page size that differs from the
+recall command's default is written into the citation's commands. Recall opens
+the committed archive read-only, so it works in a sandbox that can read the
+hook cache but not change it. Use <code>--max-archive-bytes BYTES</code> when the hook
+itself must enforce a per-session UTF-8 body quota.</p>
+<p><code>onecomp-arc status --hooks</code> lists the session archives, most recently written
+first, with how many outputs each one archived and how many characters those
+outputs held; <code>--hook-root DIR</code> reads another root. Only the catalog is read.</p>
+<h3 id="why-does-arc-recall-fail-with-sigbus-on-a-cluster-login-node">Why does ARC recall fail with <code>SIGBUS</code> on a cluster login node?<a class="headerlink" href="#why-does-arc-recall-fail-with-sigbus-on-a-cluster-login-node" title="Permanent link">&para;</a></h3>
+<p><code>onecomp-arc-recall</code> can exit with <code>Bus error</code> (status 135). This was observed
+when ARC stored its SQLite archive on Lustre, a parallel file system commonly
+used on HPC clusters. Put the archive on node-local storage, such as <code>/tmp</code>
+when it is local to the login node.</p>
+<p>For Claude Code, set the archive directory before starting the session:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="nv">ONECOMP_ARC_HOOK_ROOT</span><span class="o">=</span><span class="k">$(</span>mktemp<span class="w"> </span>-d<span class="w"> </span>/tmp/onecomp-arc-hooks.XXXXXXXX<span class="k">)</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="nb">export</span><span class="w"> </span>ONECOMP_ARC_HOOK_ROOT
+</span></code></pre></div>
+<p>If the hook already specifies <code>--hook-root</code>, set that option to the local
+directory. For the Claude Agent SDK, pass the directory as <code>hook_root</code> to
+<code>with_arc(...)</code> and keep it available until the query finishes.</p>
+<p>Run the original <code>Read</code> again and use the new <code>--grep</code> or <code>--lines</code> command on
+the same node. Commands from the earlier <code>Read</code> still point to its archive.</p>
+<h3 id="claude-code">Claude Code<a class="headerlink" href="#claude-code" title="Permanent link">&para;</a></h3>
+<p>Replacing a built-in tool's output requires Claude Code 2.1.121 or later.
+Earlier versions run the hook, which archives the output, but the model still
+sees the full result. The hook matches <code>Bash</code>, <code>PowerShell</code> where it is
+enabled on Windows, <code>Read</code> and <code>Grep</code>. A successful call shows no exit status,
+as in Claude Code itself; when Claude Code interprets a non-zero exit as
+success (<code>grep</code> finding nothing), the citation keeps that note.</p>
+<p>Claude Code numbers the lines of a <code>Read</code> result itself, so a long read is
+cited as its first whole lines followed by one line of notes. The lines keep
+the numbers Claude Code shows, also for a read that starts at an <code>offset</code>, and
+the recall commands use the same numbers (<code>--first-line</code>): <code>--lines</code>, <code>--grep</code>
+rows and page notes all name lines of the file. A <code>Grep</code> result is cited like a
+shell result, whether it lists matching lines or file names. A <code>Read</code> of an
+image, PDF or notebook is left as it is, as are the results of other tools.</p>
+<p>Claude Code sends failing commands to <code>PostToolUseFailure</code>, which cannot
+replace output, and it keeps only about the first 10,000 characters of a
+failure. Run commands that are expected to fail with long output, such as a
+test suite, through <code>onecomp-arc run</code> (below). Results longer than Claude Code's
+own limit are already saved to a file by Claude Code and are left as they are,
+as are results rendered from an image or structured content.</p>
+<h3 id="claude-agent-sdk">Claude Agent SDK<a class="headerlink" href="#claude-agent-sdk" title="Permanent link">&para;</a></h3>
+<p>An application built on the Claude Agent SDK adds the same hook in process:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">claude_agent_sdk</span><span class="w"> </span><span class="kn">import</span> <span class="n">ClaudeAgentOptions</span><span class="p">,</span> <span class="n">query</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">onecomp.compaction.adapters.claude_agent_sdk</span><span class="w"> </span><span class="kn">import</span> <span class="n">with_arc</span>
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="n">options</span> <span class="o">=</span> <span class="n">with_arc</span><span class="p">(</span><span class="n">ClaudeAgentOptions</span><span class="p">(</span><span class="n">cwd</span><span class="o">=</span><span class="s2">&quot;repo&quot;</span><span class="p">,</span> <span class="n">allowed_tools</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;Read&quot;</span><span class="p">,</span> <span class="s2">&quot;Grep&quot;</span><span class="p">]))</span>
+</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="k">async</span> <span class="k">for</span> <span class="n">message</span> <span class="ow">in</span> <span class="n">query</span><span class="p">(</span><span class="n">prompt</span><span class="o">=</span><span class="s2">&quot;Why does the test suite fail?&quot;</span><span class="p">,</span> <span class="n">options</span><span class="o">=</span><span class="n">options</span><span class="p">):</span>
+</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a>    <span class="o">...</span>
+</span></code></pre></div>
+<p><code>with_arc</code> returns a copy of the options with the ARC callback appended to any
+<code>PostToolUse</code> hooks and the recall command added to <code>allowed_tools</code>. Keyword
+arguments are the hook's settings, for example <code>inline_max_chars=12_000</code> or
+<code>hook_root=...</code>; they are checked when the options are built. Archiving runs off
+the event loop and fails open: if it fails, the model sees the original result
+and a warning is logged. <code>with_arc</code> warns when the Claude Code bundled with the
+SDK is too old to replace results. <code>arc_hooks()</code> and <code>arc_allowed_tools()</code>
+return the two parts separately. Install the SDK into the ARC environment with
+<code>pip install claude-agent-sdk</code>.</p>
+<h3 id="codex">Codex<a class="headerlink" href="#codex" title="Permanent link">&para;</a></h3>
+<p>The current Codex <code>PostToolUse</code> contract replaces a completed tool result with
+the hook <code>reason</code> when <code>decision</code> is <code>block</code>. OneComp exposes this behavior as
+<code>--codex-result-mode replace</code>, the default. Codex runs only trusted hooks: after
+<code>install --host codex</code>, start <code>codex</code>, then review and trust the hook in
+<code>/hooks</code>. Codex reads a project's <code>.codex/hooks.json</code> only in a trusted project.
+On Windows Codex runs hooks with PowerShell, and the entry's <code>commandWindows</code>
+is written for it.</p>
+<p>Codex cuts a shell output longer than its <code>tool_output_token_limit</code> before any
+hook sees it, so by default ARC can archive only the part Codex keeps. Such a
+citation says so, and a search that finds nothing says the line may be in the
+dropped part. To archive whole outputs, set the limit above the largest outputs
+you expect:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>onecomp-arc<span class="w"> </span>install<span class="w"> </span>--host<span class="w"> </span>codex<span class="w"> </span>--codex-output-limit<span class="w"> </span><span class="m">400000</span>
+</span></code></pre></div>
+<p>This writes <code>tool_output_token_limit = 400000</code>, marked as the installer's, at
+the top of the <code>config.toml</code> beside <code>hooks.json</code>. Installing without the option
+or uninstalling removes that line, and a limit you set yourself is kept (the
+report says so). The model still sees only ARC's excerpt; <code>install</code> warns while
+no limit is set.</p>
+<p>Codex declines commands its policy does not know to be safe, and in
+<code>codex exec</code> that ends the call. <code>install</code> therefore writes
+<code>rules/onecomp-arc.rules</code>, an execpolicy <code>prefix_rule</code> that allows only this
+environment's <code>onecomp-arc-recall</code>, and <code>uninstall</code> removes it. The rule matches
+the command as the citation writes it; Codex declines the PowerShell call
+operator (<code>&amp; 'path'</code>) whatever the rules say, so PowerShell citations ask the
+model not to add it. Codex does not report the exit status to the hook, so
+citations say <code>exit status unknown</code> rather than claiming success.</p>
+<p>The standalone boundary remains useful for older host versions and commands
+outside the hook contract:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>run<span class="w"> </span>--<span class="w"> </span>pytest<span class="w"> </span>-q
+</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>run<span class="w"> </span>--<span class="w"> </span>rg<span class="w"> </span>pattern<span class="w"> </span>src<span class="w"> </span>tests
+</span></code></pre></div>
+<p><code>run</code> isolates the command in its own process group on POSIX. On Windows it
+ends the whole process tree with <code>taskkill /T</code>. A configured timeout therefore
+stops descendants as well as the direct child, including a grandchild that
+still owns the captured output pipe. Output size is unlimited by default.
+<code>--max-output-bytes</code> switches to exact fail-open streaming above a chosen size.
+On Windows, <code>.cmd</code> and <code>.bat</code> programs such as <code>npm</code> are resolved through
+<code>PATH</code>.</p>
+<p><code>context</code> is an explicit archival-only compatibility mode that retains native
+output. <code>block</code> aliases <code>replace</code> at the current wire layer, while <code>stop</code> uses
+the universal continuation contract. Validate host upgrades against the
+checked-in contract test before relying on replacement.</p>
+<h3 id="opencode">OpenCode<a class="headerlink" href="#opencode" title="Permanent link">&para;</a></h3>
+<p>Generate a typed plugin and place it in the host's plugin directory:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>onecomp-arc<span class="w"> </span>--config<span class="w"> </span>.onecomp/compaction/config.json<span class="w"> </span>plugin<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="w">  </span>--host<span class="w"> </span>opencode<span class="w"> </span>--output<span class="w"> </span>.opencode/plugins/onecomp-compaction.ts
+</span></code></pre></div>
+<p>The plugin keys persistence by <code>sessionID</code> and <code>callID</code>, replaces
+<code>output.output</code> in <code>tool.execute.after</code> with the same citation, and adds recall
+guidance during <code>experimental.session.compacting</code>. <code>--inline-max-chars</code> and
+<code>--hook-timeout</code> (seconds; default: no limit) are written into the plugin.</p>
+<h3 id="openhands-sdk">OpenHands SDK<a class="headerlink" href="#openhands-sdk" title="Permanent link">&para;</a></h3>
+<p>The optional adapter emits a native <code>Condensation</code>, so forgotten events are
+actually removed from the model view, and gives the agent recall and list tools
+backed by the same formal archive:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openhands.sdk</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Tool</span>
+</span><span id="__span-15-2"><a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openhands.tools.terminal</span><span class="w"> </span><span class="kn">import</span> <span class="n">TerminalTool</span>
+</span><span id="__span-15-3"><a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">onecomp.compaction.adapters.openhands</span><span class="w"> </span><span class="kn">import</span> <span class="n">OpenHandsArcCondenser</span>
+</span><span id="__span-15-4"><a id="__codelineno-15-4" name="__codelineno-15-4" href="#__codelineno-15-4"></a>
+</span><span id="__span-15-5"><a id="__codelineno-15-5" name="__codelineno-15-5" href="#__codelineno-15-5"></a><span class="n">condenser</span> <span class="o">=</span> <span class="n">OpenHandsArcCondenser</span><span class="p">(</span><span class="n">wal_path</span><span class="o">=</span><span class="s2">&quot;/secure/onecomp-archive/agent.sqlite3&quot;</span><span class="p">)</span>
+</span><span id="__span-15-6"><a id="__codelineno-15-6" name="__codelineno-15-6" href="#__codelineno-15-6"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-15-7"><a id="__codelineno-15-7" name="__codelineno-15-7" href="#__codelineno-15-7"></a>    <span class="n">llm</span><span class="o">=</span><span class="n">llm</span><span class="p">,</span>
+</span><span id="__span-15-8"><a id="__codelineno-15-8" name="__codelineno-15-8" href="#__codelineno-15-8"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">Tool</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="n">TerminalTool</span><span class="o">.</span><span class="n">name</span><span class="p">),</span> <span class="o">*</span><span class="n">condenser</span><span class="o">.</span><span class="n">tools</span><span class="p">()],</span>
+</span><span id="__span-15-9"><a id="__codelineno-15-9" name="__codelineno-15-9" href="#__codelineno-15-9"></a>    <span class="n">condenser</span><span class="o">=</span><span class="n">condenser</span><span class="p">,</span>
+</span><span id="__span-15-10"><a id="__codelineno-15-10" name="__codelineno-15-10" href="#__codelineno-15-10"></a><span class="p">)</span>
+</span></code></pre></div>
+<p><code>arc_recall</code> reads the archive the way the recall command does.
+<code>recall_kind="search"</code> with <code>text</code> returns the matching lines with their
+numbers, as many as fit one recall, and says how many it left out.
+<code>recall_kind="lines"</code> reads <code>first_line</code> to <code>last_line</code> a page at a time; a
+long read ends with the exact <code>arc_recall(...)</code> call that continues it, so it
+is never refused. <code>full</code> returns a whole output only when it fits one recall
+(<code>recall_max_chars</code>, 4,096 by default), and otherwise points to search and
+lines. <code>obs_id</code> may be given as cited, with its <code>§</code>. <code>arc_list_observations</code>
+finds outputs by command, newest first; a page holds what one recall would,
+and its <code>next_cursor</code> continues the list. A model often makes several recalls
+in one response, so <code>recall_per_step</code> is unset (no per-response limit) unless
+you set it.</p>
+<p>Install it with <code>pip install onecomp[openhands]</code>; the SDK is intentionally not a
+OneComp core dependency. <code>max_size</code>, <code>keep_first</code> and <code>minimum_progress</code> default
+to the values of OpenHands' own <code>LLMSummarizingCondenser</code> and follow its rules:
+<code>keep_first</code> must leave room for a condensation (<code>max_size // 2 - keep_first - 1</code>
+is at least 1), and token pressure is measured against the smaller of
+<code>max_tokens</code> and the agent LLM's input limit. The archive opens on first use.
+OpenHands rebuilds the condenser when it resumes or forks a conversation; every
+instance with the same <code>runtime_id</code> and configuration shares one archive, which
+closes with the last instance. Pass <code>wal_path</code> to keep observations across
+processes, and call <code>close()</code> at the end of a run. Failed commands are archived
+as failures. System and developer instructions and the task, the first user
+message, are never forgotten; a hard reset summarizes the task only when the
+task alone is over the token limit. When a condensation forgets a recall, a
+recall that returned an output whole is cited under that output's original
+identity. A search result or a page is kept as its own observation, so a line
+the model found stays visible in the summary. Summaries name each tool call by
+its tool and arguments, for example
+<code>file_editor: str_replace path=src/app.py old_str=… new_str=…</code>, with a
+multi-line value shown as <code>…</code>.</p>
+<h3 id="mcp">MCP<a class="headerlink" href="#mcp" title="Permanent link">&para;</a></h3>
+<p><code>onecomp-mcp</code> starts in automatic protocol mode and exposes authenticated
+formal sessions by default. MCP provides storage and recall, but a stock MCP
+tool cannot mutate its host's private transcript. Automatic reduction still
+requires a condenser, hook, or custom host that applies the returned message
+list. See the <a href="../mcp-server/">MCP guide</a>.</p>
+<p><code>compaction_verify_value</code> supports the backward-compatible substring check,
+an <code>exact_line</code> mode, an optional literal prefix, and optional binding to one
+<code>obs_id</code>. Prefer the strongest available combination before an agent copies a
+credential-like or task-critical value. Persistent sessions hold both an
+in-process lease and a non-blocking OS lock, so separate local MCP processes
+cannot share one archive's per-step recall state.</p>
+<h2 id="single-run-evidence">Single-run evidence<a class="headerlink" href="#single-run-evidence" title="Permanent link">&para;</a></h2>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">onecomp.analyzer.compaction</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+</span><span id="__span-16-2"><a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a>    <span class="n">build_run_report</span><span class="p">,</span>
+</span><span id="__span-16-3"><a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a>    <span class="n">save_run_report</span><span class="p">,</span>
+</span><span id="__span-16-4"><a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a>    <span class="n">visualize_run</span><span class="p">,</span>
+</span><span id="__span-16-5"><a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a><span class="p">)</span>
+</span><span id="__span-16-6"><a id="__codelineno-16-6" name="__codelineno-16-6" href="#__codelineno-16-6"></a>
+</span><span id="__span-16-7"><a id="__codelineno-16-7" name="__codelineno-16-7" href="#__codelineno-16-7"></a><span class="n">report</span> <span class="o">=</span> <span class="n">build_run_report</span><span class="p">(</span><span class="n">compactor</span><span class="p">,</span> <span class="n">run_name</span><span class="o">=</span><span class="s2">&quot;repository agent&quot;</span><span class="p">)</span>
+</span><span id="__span-16-8"><a id="__codelineno-16-8" name="__codelineno-16-8" href="#__codelineno-16-8"></a><span class="n">save_run_report</span><span class="p">(</span><span class="n">report</span><span class="p">,</span> <span class="s2">&quot;results/run-report.json&quot;</span><span class="p">)</span>
+</span><span id="__span-16-9"><a id="__codelineno-16-9" name="__codelineno-16-9" href="#__codelineno-16-9"></a><span class="n">visualize_run</span><span class="p">(</span><span class="n">report</span><span class="p">,</span> <span class="s2">&quot;results/run-dashboard&quot;</span><span class="p">)</span>
+</span></code></pre></div>
+<p>Reports and plots include operation timing, compaction trajectory, archive
+sizes, recall mix, and checksum coverage. Observation bodies and free-form
+extras are excluded, but command/path/tag metadata can still be sensitive. The
+dashboard uses a white, print-friendly run view with
+bounded labels and high-cardinality aggregation. Use the public deterministic
+benchmark for comparable measurements:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>python<span class="w"> </span>benchmark/compaction/run_benchmark.py<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-17-2"><a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a><span class="w">  </span>--output-dir<span class="w"> </span>results/compaction/formal-v1
+</span></code></pre></div>
+<h2 id="guarantees-and-qualification-boundary">Guarantees and qualification boundary<a class="headerlink" href="#guarantees-and-qualification-boundary" title="Permanent link">&para;</a></h2>
+<p><code>formal-v1</code> provides the following when its integration contract is followed:</p>
+<ul>
+<li>append-only occurrence identity with fixed-width IDs,</li>
+<li>idempotent host-event retries and conflict detection,</li>
+<li>transactional body/ID commit and crash-safe SQLite WAL persistence,</li>
+<li>indexed literal progress checks with exact post-filtering and a portable fallback,</li>
+<li>exact full, range, text-chunk, and token-ID reconstruction,</li>
+<li>complete body-free catalog pagination,</li>
+<li>bounded model-facing recall responses,</li>
+<li>an auditable final provider-request guard,</li>
+<li>body-free status, report, and visualization telemetry.</li>
+</ul>
+<p>Compaction summaries carry private, hash-checked structured entries while they
+remain in the host-owned buffer. Re-compaction therefore adjusts individual
+trajectory entries and observation handles instead of reparsing a free-form
+summary string. Private provenance fields are removed before provider dispatch.</p>
+<p>Those entries are trusted only under the key that made them, by default a key
+private to the process: after a restart an earlier summary is read as text, and
+only the handles in it that the archive holds are cited again. A <code>formal-v1</code>
+configuration can keep the key in a file instead, with <code>summary_key_path</code>
+(<code>onecomp-mcp --summary-key-path</code> for every MCP session). The file is created
+on first use, readable by its owner only, and a process that reopens the same
+archive with it trusts the summaries made before. Keep it private: whoever can
+read it can make a summary the archive trusts. The OpenHands condenser keeps no
+such entries across a restart, since OpenHands stores a summary's text only.</p>
+<p>The following remain deployment responsibilities:</p>
+<ul>
+<li>choose an authoritative tokenizer and accurate serialization margin,</li>
+<li>secure the archive directory, backups, and process account,</li>
+<li>encrypt storage at the filesystem or volume layer when required,</li>
+<li>define retention/deletion policy outside the append-only archive,</li>
+<li>redact sensitive command and metadata fields before external sharing,</li>
+<li>validate each host version's hook/condenser contract,</li>
+<li>account for multimodal payloads in the final provider counter.</li>
+</ul>
+<p>The compatibility-only <code>experimental-v1</code> profile preserves earlier behavior
+but does not carry the formal guarantees above.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.code.copy", "content.code.annotate", "navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.suggest", "search.highlight", "toc.follow"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.d7400e89.min.js"></script>
+      
+        <script src="../../javascripts/mathjax.js"></script>
+      
+        <script src="https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js"></script>
+      
+    
+  </body>
+</html>
