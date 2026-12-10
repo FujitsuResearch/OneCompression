@@ -18,7 +18,11 @@ from onecomp.quantizer._quantizer import QuantizationResult, Quantizer
 from onecomp.quantizer.dbf import DBF
 from onecomp.quantizer.gptq import GPTQ
 from onecomp.quantizer.gptq.gptq_layer import PACKABLE_WBITS
-from onecomp.utils import effective_bits_for_quantizer, effective_bits_per_param
+from onecomp.utils import (
+    effective_bits_for_quantizer,
+    effective_bits_per_param,
+    group_size_for_quantizer,
+)
 
 from .dbf_fallback import inject_dbf, reject_mps_dbf_fallback
 from .ilp import _find_candidates, assign_by_ilp
@@ -402,9 +406,7 @@ class AutoBitQuantizer(Quantizer):
         if not candidates:
             return
 
-        group_sizes = [
-            getattr(q, "groupsize", getattr(q, "group_size", -1)) or -1 for q in self.quantizers
-        ]
+        group_sizes = [group_size_for_quantizer(candidate) for candidate in self.quantizers]
 
         raw_target = self.target_bit
         total_params = sum(m.weight.numel() for _, m in candidates)
@@ -437,6 +439,11 @@ class AutoBitQuantizer(Quantizer):
             self.flag_hessian = any(q.flag_hessian for q in self.quantizers)
             self.flag_xtx = any(q.flag_xtx for q in self.quantizers)
             self.flag_nsamples = any(q.flag_nsamples for q in self.quantizers)
+            self.hessian_dtype = self.quantizers[0].hessian_dtype
+            for quantizer in self.quantizers[1:]:
+                self.hessian_dtype = torch.promote_types(
+                    self.hessian_dtype, quantizer.hessian_dtype
+                )
             # AutoBit supports QEP only when *all* candidate quantizers support it
             # (the per-layer assignment may dispatch to any child quantizer).
             self.flag_qep_supported = all(q.flag_qep_supported for q in self.quantizers)

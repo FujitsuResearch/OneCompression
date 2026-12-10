@@ -6,9 +6,14 @@ Author: Akihiro Yoshida
 
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
-import torch
+try:
+    import torch
+except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency
+    torch = None
 
 _BYTES_PER_GB = 1e9
 
@@ -57,6 +62,14 @@ def raw_bits_for_quantizer(q):
     return None
 
 
+def group_size_for_quantizer(quantizer):
+    """Resolve GPTQ's groupsize or JointQ's group_size; -1 denotes per-channel."""
+    group_size = getattr(quantizer, "groupsize", None)
+    if group_size is None:
+        group_size = getattr(quantizer, "group_size", None)
+    return group_size if group_size is not None else -1
+
+
 def effective_bits_for_quantizer(q, in_features=None):
     """Effective bits per param for one quantizer, including scale/zero metadata.
 
@@ -68,13 +81,9 @@ def effective_bits_for_quantizer(q, in_features=None):
     if raw is None:
         return 16.0
 
-    gs = getattr(q, "groupsize", None)
-    if gs is None:
-        gs = getattr(q, "group_size", -1)
-
     return effective_bits_per_param(
         wbits=raw,
-        group_size=gs if gs is not None else -1,
+        group_size=group_size_for_quantizer(q),
         in_features=in_features,
     )
 
@@ -100,7 +109,7 @@ def weight_memory_gb(
 
 
 def _per_channel_meta(
-    model: "torch.nn.Module",
+    model: "torch.nn.Module | Any",
     quantizable_ratio: float,
     scale_bits: int = 16,
     zero_bits: int = None,
@@ -121,6 +130,8 @@ def _per_channel_meta(
             default for ``zero_bits`` (packed at ``wbits`` in the
             AutoGPTQ format).
     """
+    if torch is None:
+        raise ModuleNotFoundError("torch is required for VRAM bitwidth estimation")
     if zero_bits is None:
         zero_bits = wbits
     meta_per_param = scale_bits + zero_bits
@@ -154,7 +165,7 @@ class VRAMBitwidthEstimation:
 
 
 def estimate_target_bitwidth(
-    model: torch.nn.Module,
+    model: "torch.nn.Module | Any",
     vram_ratio: float = 0.70,
     *,
     total_vram_gb: float = None,
@@ -171,6 +182,9 @@ def estimate_target_bitwidth(
     ``nvidia-smi``), multiplies by ``vram_ratio``, and solves for the
     largest bitwidth whose total memory (weights **+** scale/zero
     metadata) stays within that budget.
+
+    This function requires ``torch`` at runtime; missing torch raises a
+    clear ModuleNotFoundError when the function is invoked.
 
     In GPTQ's packed inference format (AutoGPTQ convention):
 

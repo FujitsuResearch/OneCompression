@@ -54,6 +54,8 @@ For full control over each step, see the [step-by-step workflow](user-guide/basi
 - **Web Dashboard (HPC)** -- A browser-based dashboard for launching quantization jobs, deploying models, and validating chat-based inference in HPC environments. See the [dashboard README](../dashboard/README.md).
 - **GGUF Export & Hugging Face Hub Integration**: Convert models to the GGUF v3 format (F16) for llama.cpp/Ollama with a dependency-free built-in writer, generate model cards with quantization recipes and evaluation results, and push save directories to the Hugging Face Hub. Supports Llama (SentencePiece or Llama-3-style BPE) and Qwen2 (BPE) architectures, including multi-EOS stop-token mapping. See the [GGUF Export guide](user-guide/gguf-export.md).
 - **OpenVINO Export** -- Export supported OneComp GPTQ 4-bit text-generation checkpoints to OpenVINO IR using an isolated, dependency-locked OpenVINO 2026.3.1 environment and conversion example. Checkpoint metadata is normalized in a temporary copy without modifying the source. See the [OpenVINO export guide](https://github.com/FujitsuResearch/OneCompression/blob/main/envs/openvino/README.md).
+- **Addressable Recall Compaction (ARC)** -- Replace long tool outputs in an agent's history with compact references. The agent can search the original output in SQLite and retrieve exact lines without reloading the entire result. See the [ARC guide](user-guide/arc-compaction.md).
+- **Reasoning Compression** -- Set a reasoning token budget per request or use a stopping policy to decide when the model should move from reasoning to its final answer. Disabled by default; see the [reasoning compression guide](user-guide/reasoning-compression.md) for Transformers and vLLM support.
 
 ## Supported Models
 
@@ -196,6 +198,20 @@ url={https://openreview.net/forum?id=a3l3K9khbL}
     archivePrefix={arXiv},
     primaryClass={cs.LG},
     url={https://arxiv.org/abs/2611.20384},
+}
+```
+
+[ARC (Addressable Recall Compaction)](https://arxiv.org/abs/2607.25066):
+
+```bibtex
+@misc{dang2026addressablerecallcompactionlong,
+      title={Addressable Recall Compaction for Long Context-Window Control in AI Agents},
+      author={Thang Dang and Yuma Ichikawa and Sakina Fatima and Koichi Shirahata},
+      year={2026},
+      eprint={2607.25066},
+      archivePrefix={arXiv},
+      primaryClass={cs.AI},
+      url={https://arxiv.org/abs/2607.25066},
 }
 ```
 

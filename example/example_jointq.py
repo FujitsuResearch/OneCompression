@@ -19,6 +19,8 @@ model_config = ModelConfig(
 )
 
 # Configure the quantization method
+# For recommended regularization settings, see the JointQ guide:
+# https://FujitsuResearch.github.io/OneCompression/algorithms/jointq/#recommended-per-layer-settings
 jointq = JointQ(bits=4, group_size=128)
 
 # Configure the runner

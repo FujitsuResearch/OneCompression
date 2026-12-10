@@ -235,6 +235,36 @@ class TestDbfStateSaveLoad:
 
         assert torch.allclose(modules[0][1].scaling0.data, original_s0)
 
+    def test_rollback_state_is_materialized_for_inference(self):
+        """Rollback state is converted back to frozen inference parameters."""
+        from onecomp.post_process._global_ptq.dbf_adapter import (
+            find_dbf_modules,
+            load_dbf_state,
+            save_dbf_state,
+            setup_dbf_differentiable,
+            write_back_dbf_scaling,
+        )
+
+        model = _TinyDBFModel()
+        modules = find_dbf_modules(model)
+        initial_state = save_dbf_state(modules)
+        _original_forwards, _scaling_params = setup_dbf_differentiable(modules)
+
+        with torch.no_grad():
+            for _name, module in modules:
+                for attr in ("scaling0", "scaling2", "scaling4"):
+                    getattr(module, attr).fill_(7.0)
+
+        load_dbf_state(modules, initial_state)
+        write_back_dbf_scaling(modules)
+
+        for name, module in modules:
+            for attr in ("scaling0", "scaling2", "scaling4"):
+                parameter = getattr(module, attr)
+                assert torch.equal(parameter, initial_state[name][attr])
+                assert parameter.dtype == torch.float16
+                assert parameter.requires_grad is False
+
     def test_global_ptq_exception_restores_state(self, monkeypatch):
         from onecomp.post_process._global_ptq import core
         from onecomp.post_process._global_ptq.dbf_adapter import (
