@@ -133,6 +133,7 @@ from onecomp.cpu.eval.parity import (
 onecomp-gguf export  --quantized-dir ./model-gptq-4bit --out ./model.gguf
 onecomp-gguf export  --quantized-dir ./model-mixed     --out ./model.gguf --mode mixed
 onecomp-gguf run     --gguf ./model.gguf --prompt "Fujitsu is" --stream
+onecomp-gguf run     --gguf ./model.gguf --prompt "Fujitsu is" --n-gpu-layers -1  # GPU offload
 onecomp-gguf inspect --gguf ./model.gguf
 onecomp-gguf ppl     --gguf ./model.gguf --text-file ./wiki.txt
 onecomp-gguf bench   --gguf ./model.gguf --gen-tokens 64
