@@ -10,15 +10,20 @@ Authors: Yoshiyuki Ishii, Keiji Kimura, Yuma Ichikawa
 
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from logging import getLogger
-from typing import Optional
+from typing import Callable, Optional
 
 import torch.nn as nn
 
 from ..calibration import CalibrationConfig
 from ..model_config import ModelConfig
 from ._base import PostQuantizationProcess
+from .quantization_training_state import (
+    QuantizationTrainingStateFactory,
+    decorate_quantization_training_state,
+)
+from .training_extension import TrainingExtension
 
 logger = getLogger(__name__)
 
@@ -85,6 +90,8 @@ class GlobalPTQ(PostQuantizationProcess):
         grad_accum_steps (int):
             Number of gradient accumulation steps before each
             optimiser update.  Default is 1 (no accumulation).
+        training_extension (TrainingExtension or None):
+            Optional training customisation. Default is None.
 
     Buffer layout:
         ``GlobalPTQ`` accepts a quantized model with either packed or unpacked
@@ -158,6 +165,32 @@ class GlobalPTQ(PostQuantizationProcess):
     # --- Gradient Accumulation ---
     grad_accum_steps: int = 1
 
+    # --- Optional training customisation ---
+    training_extension: Optional[TrainingExtension] = field(
+        default=None,
+        repr=False,
+        compare=False,
+        metadata={"persist": False},
+    )
+    training_extensions: tuple[TrainingExtension, ...] = field(
+        default_factory=tuple,
+        repr=False,
+        compare=False,
+        metadata={"persist": False},
+    )
+    training_state_factory: Optional[QuantizationTrainingStateFactory] = field(
+        default=None,
+        repr=False,
+        compare=False,
+        metadata={"persist": False},
+    )
+    training_result_transform: Optional[Callable[[dict], dict]] = field(
+        default=None,
+        repr=False,
+        compare=False,
+        metadata={"persist": False},
+    )
+
     def __post_init__(self):
         super().__post_init__()
         if self.epochs < 1:
@@ -171,6 +204,12 @@ class GlobalPTQ(PostQuantizationProcess):
                 f"num_calibration_samples must be >= 1, got "
                 f"{self.calibration_config.num_calibration_samples}"
             )
+
+    def _resolved_training_extensions(self) -> tuple[TrainingExtension, ...]:
+        """Return configured extensions in deterministic declaration order."""
+        if self.training_extension is None:
+            return self.training_extensions
+        return (self.training_extension, *self.training_extensions)
 
     def _run(
         self,
@@ -190,23 +229,8 @@ class GlobalPTQ(PostQuantizationProcess):
                 Model configuration (provides tokenizer, model path, etc.).
         """
         from ._global_ptq.core import run_kl_distillation
-        from ._global_ptq.dbf_adapter import (
-            load_dbf_state,
-            restore_dbf_original,
-            save_dbf_state,
-            write_back_dbf_scaling,
-        )
-        from ._global_ptq.gptq_adapter import (
-            load_gptq_state,
-            restore_gptq_original,
-            save_gptq_state,
-        )
         from ._global_ptq.helpers import detect_quantization_method
-        from ._global_ptq.mdbf_adapter import (
-            load_mdbf_state,
-            restore_mdbf_original,
-            save_mdbf_state,
-        )
+        from ._global_ptq.training_state import _QuantizationTrainingState
 
         original_use_cache = getattr(
             getattr(quantized_model, "config", None),
@@ -214,13 +238,17 @@ class GlobalPTQ(PostQuantizationProcess):
             None,
         )
         method, detected_modules = detect_quantization_method(quantized_model)
-        initial_state = None
-        if method == "gptq":
-            initial_state = save_gptq_state(detected_modules)
-        elif method == "dbf":
-            initial_state = save_dbf_state(detected_modules)
-        elif method == "mdbf":
-            initial_state = save_mdbf_state(detected_modules)
+        quantization_state = _QuantizationTrainingState(
+            method or "",
+            detected_modules,
+            {},
+            optimize_binary=self.optimize_binary,
+        )
+        quantization_state = decorate_quantization_training_state(
+            quantization_state,
+            self.training_state_factory,
+        )
+        initial_state = quantization_state.snapshot()
 
         try:
             results = run_kl_distillation(
@@ -243,21 +271,20 @@ class GlobalPTQ(PostQuantizationProcess):
                 early_stopping_patience=self.early_stopping_patience,
                 use_mixed_precision=self.use_mixed_precision,
                 grad_accum_steps=self.grad_accum_steps,
+                training_extensions=self._resolved_training_extensions(),
+                _quantization_state=quantization_state,
             )
 
         except Exception:
             logger.exception("GlobalPTQ training failed — restoring model.")
-            if initial_state is not None:
-                if method == "gptq":
-                    load_gptq_state(detected_modules, initial_state)
-                    restore_gptq_original(detected_modules, {}, cleanup=True)
-                elif method == "dbf":
-                    load_dbf_state(detected_modules, initial_state)
-                    write_back_dbf_scaling(detected_modules)
-                    restore_dbf_original(detected_modules, {}, cleanup=True)
-                elif method == "mdbf":
-                    load_mdbf_state(detected_modules, initial_state)
-                    restore_mdbf_original(detected_modules, {}, cleanup=True)
+            try:
+                quantization_state.rollback(initial_state)
+            except Exception:
+                logger.exception("GlobalPTQ state rollback failed during cleanup.")
+            try:
+                quantization_state.cleanup()
+            except Exception:
+                logger.exception("GlobalPTQ state cleanup failed.")
             quantized_model.cpu()
             for p in quantized_model.parameters():
                 p.requires_grad = False
@@ -279,4 +306,6 @@ class GlobalPTQ(PostQuantizationProcess):
                 results.get("reason", "unknown"),
             )
 
+        if self.training_result_transform is not None:
+            results = self.training_result_transform(results)
         return results

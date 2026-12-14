@@ -272,6 +272,111 @@ def test_deepspeed_zero2_via_runner():
     log("PASSED")
 
 
+def test_deepspeed_zero2_extension_lifecycle():
+    """Generic training extension lifecycle under DeepSpeed ZeRO-2."""
+    log("Quantizing model...")
+    model, model_config = quantize_model()
+
+    from onecomp import (
+        CalibrationConfig,
+        GlobalPTQDistributed,
+        TrainingExtension,
+        TrainingOutcome,
+        TrainingPhase,
+    )
+
+    class _LifecycleProbe(TrainingExtension):
+        def __init__(self):
+            self.context = None
+            self.loss_calls = 0
+            self.prepare_calls = 0
+            self.resume_calls = 0
+            self.commit_calls = 0
+            self.evaluation_active = False
+            self.events = []
+            self.outcome = None
+
+        def setup(self, context):
+            self.context = context
+
+        def additional_loss(self, context, phase, inputs, student_logits):
+            del context, inputs
+            assert phase is TrainingPhase.TRAIN
+            self.loss_calls += 1
+            return student_logits.sum() * 0.0
+
+        def prepare_evaluation(self, context):
+            del context
+            assert not self.evaluation_active, "Evaluation prepared twice without finalization"
+            self.evaluation_active = True
+            self.prepare_calls += 1
+            self.events.append("prepare")
+
+        def resume_training(self, context):
+            del context
+            assert self.evaluation_active, "Resume without a prepared evaluation"
+            self.evaluation_active = False
+            self.resume_calls += 1
+            self.events.append("resume")
+
+        def commit_evaluation(self, context):
+            del context
+            assert self.evaluation_active, "Commit without a prepared evaluation"
+            self.evaluation_active = False
+            self.commit_calls += 1
+            self.events.append("commit")
+
+        def cleanup(self, context, outcome):
+            del context
+            assert not self.evaluation_active, "Cleanup left an evaluation unfinalized"
+            self.outcome = outcome
+
+    extension = _LifecycleProbe()
+    process = GlobalPTQDistributed(
+        epochs=1,
+        gptq_lr=5e-6,
+        calibration_config=CalibrationConfig(
+            num_calibration_samples=8,
+            max_length=128,
+        ),
+        deepspeed_config=os.path.abspath(DS_CONFIG),
+        training_extension=extension,
+    )
+
+    process.run(model, model_config)
+
+    assert extension.context.global_rank == int(os.environ["RANK"])
+    assert extension.context.local_rank == int(os.environ["LOCAL_RANK"])
+    assert extension.context.world_size == int(os.environ["WORLD_SIZE"])
+    assert extension.loss_calls > 0
+    assert extension.prepare_calls > 0
+    assert extension.resume_calls + extension.commit_calls == extension.prepare_calls
+    assert not extension.evaluation_active
+    assert extension.outcome in {
+        TrainingOutcome.COMMITTED,
+        TrainingOutcome.ROLLED_BACK,
+    }
+    if extension.outcome is TrainingOutcome.COMMITTED:
+        assert extension.commit_calls == 1
+        assert extension.events[-1] == "commit"
+    else:
+        assert extension.commit_calls == 0
+        assert extension.events[-1] == "resume"
+    log(
+        f"Lifecycle: prepare={extension.prepare_calls}, resume={extension.resume_calls}, "
+        f"commit={extension.commit_calls}, outcome={extension.outcome.name}, "
+        f"events={extension.events}"
+    )
+    assert {str(parameter.device) for parameter in model.parameters()} == {"cpu"}
+    assert not model.training
+    assert all(not parameter.requires_grad for parameter in model.parameters())
+
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+    log("PASSED")
+
+
 # ---------------------------------------------------------------------------
 # Test: Production-sized model (8B) on multiple GPUs
 # ---------------------------------------------------------------------------
@@ -630,6 +735,7 @@ REQUIRES_MULTI_GPU = {
     "deepspeed_zero2_gptq",
     "deepspeed_zero2_ntp",
     "deepspeed_zero2_via_runner",
+    "deepspeed_zero2_extension_lifecycle",
     "large_model_distributed",
     "large_model_distributed_ntp",
     "speedup_timed",
@@ -644,6 +750,7 @@ TEST_MAP = {
     "deepspeed_zero2_gptq": test_deepspeed_zero2_gptq,
     "deepspeed_zero2_ntp": test_deepspeed_zero2_ntp,
     "deepspeed_zero2_via_runner": test_deepspeed_zero2_via_runner,
+    "deepspeed_zero2_extension_lifecycle": test_deepspeed_zero2_extension_lifecycle,
     "large_model_distributed": test_large_model_distributed,
     "large_model_distributed_ntp": test_large_model_distributed_ntp,
     "speedup_timed": test_speedup_timed,

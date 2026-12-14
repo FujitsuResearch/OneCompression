@@ -44,8 +44,9 @@ of any layer-wise quantizer. It compensates for the error that propagates from o
 the next during sequential quantization. See
 [Arai & Ichikawa, NeurIPS 2025](https://openreview.net/forum?id=a3l3K9khbL) for details.
 
-QEP can be combined with quantizers that declare QEP support. JointQ does not
-support QEP and must be run with `qep=False`.
+QEP can be combined with quantizers that declare QEP support, including GPTQ
+and JointQ. JointQ supports both the generic and architecture-aware QEP paths;
+see [QEP with JointQ](qep.md#jointq) for the recommended settings.
 
 ```python
 runner = Runner(
@@ -63,7 +64,8 @@ optimizes related module groups such as Q/K, V/O, MLP up/down, or residual paths
 then projects the refined solution back through the underlying quantizer. See
 [Ichikawa et al., 2025](https://arxiv.org/abs/2512.01546) for details.
 
-LPCD can be used with or without QEP:
+GPTQ supports LPCD with or without QEP. JointQ does not support LPCD, either
+on its own or as an AutoBit candidate. The following example uses GPTQ:
 
 ```python
 from onecomp import GPTQ, LPCDConfig, Runner

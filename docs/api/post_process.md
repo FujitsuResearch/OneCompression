@@ -18,6 +18,51 @@ Post-quantization process classes for improving quantized model accuracy.
     options:
       show_source: false
 
+### Training Extensions
+
+These public Lab contracts customize Global PTQ without depending on private
+training engines or quantization adapters. See the
+[training extension guide](../user-guide/post-process.md#public-training-extensions)
+for callback ordering, snapshot ownership, and failure handling.
+
+::: onecomp.post_process.TrainingExtension
+    options:
+      show_source: false
+
+::: onecomp.post_process.TrainingContext
+    options:
+      show_source: false
+
+::: onecomp.post_process.TrainingOutcome
+    options:
+      show_source: false
+
+::: onecomp.post_process.TrainingPhase
+    options:
+      show_source: false
+
+### Quantization Training State
+
+`training_state_factory(default_state, module_states)` returns a
+`QuantizationTrainingState`, usually a decorator delegating to `default_state`.
+`module_states` is a tuple of `QuantizationModuleState` views; each exposes a
+module name, the module, and a read-only mapping of public trainable values.
+The mapping does not make the underlying tensors immutable. Values may be empty
+before setup or for methods without exposed values; inspect the state's
+`module_states` property after setup when needed.
+
+::: onecomp.post_process.QuantizationTrainingState
+    options:
+      show_source: false
+
+::: onecomp.post_process.QuantizationTrainingStateFactory
+    options:
+      show_source: false
+
+::: onecomp.post_process.QuantizationModuleState
+    options:
+      show_source: false
+
 ## Block-wise PTQ
 
 ::: onecomp.post_process.BlockWisePTQ

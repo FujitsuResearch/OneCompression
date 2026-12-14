@@ -109,6 +109,99 @@ runner = Runner(
 runner.run()
 ```
 
+### JointQ
+
+JointQ supports both QEP implementations. QEP first corrects the layer weights;
+JointQ then uses those corrected weights as its optimization target, not the
+original, uncorrected weights.
+
+```python
+from onecomp.quantizer.jointq import JointQ
+
+jointq = JointQ(
+    bits=4,
+    group_size=128,
+    regularization_lambda=None,
+    regularization_retry_lambda=None,
+)
+
+runner = Runner(
+    model_config=model_config,
+    quantizer=jointq,
+    qep=True,
+)
+runner.run()
+```
+
+The input statistics supplied to JointQ are computed from the partially quantized
+model's activations. They do not include QEP's damping or JointQ's regularization;
+JointQ applies its configured regularization internally. QEP's damping is used
+only to solve for the weight correction. Architecture-aware QEP computes the
+statistics in FP64 when JointQ is a candidate, which increases statistics memory
+and can increase computation time compared with FP32-only quantizers.
+
+!!! warning "JointQ regularization with QEP is under research"
+    Using JointQ regularization with QEP remains available, but its effect on
+    quantization quality is under research. The regularization term penalizes
+    deviation from the QEP-corrected weights, not the original model weights;
+    this changes the objective and is not necessarily the desired constraint
+    when compensating for propagated errors.
+
+    For QEP runs, we recommend disabling JointQ regularization, including the
+    automatic regularization retry: set both `regularization_lambda=None` and
+    `regularization_retry_lambda=None`, and leave `regularization_lambda_by_layer`
+    unset. Setting only `regularization_lambda=None` is insufficient because
+    the retry is enabled by default. Apply this recommendation to JointQ
+    candidates inside AutoBit as well. This does not disable QEP's numerical
+    damping (`QEPConfig.percdamp`), which serves a separate purpose.
+
+    Runner logs one warning during settings validation if a JointQ quantizer
+    or AutoBit candidate enables regularization or an automatic retry. This
+    includes the default retry setting, even if a retry never occurs. Runner
+    does not change the settings or stop quantization.
+
+The `Runner(qep=True)` workflow described here is separate from
+`Runner.quantize_with_jointq_error_propagation()`, which uses JointQ-specific
+re-optimization after the initial quantization.
+
+### AutoBit with JointQ Candidates
+
+AutoBit can allocate different JointQ bit widths across layers while applying
+QEP. The following example uses 2-bit and 4-bit JointQ candidates. Disable
+fused-layer constraints, which currently require GPTQ candidates:
+
+```python
+from onecomp.quantizer.autobit import AutoBitQuantizer
+from onecomp.quantizer.jointq import JointQ
+
+autobit = AutoBitQuantizer(
+    quantizers=[
+        JointQ(bits=bits, regularization_lambda=None, regularization_retry_lambda=None)
+        for bits in (2, 4)
+    ],
+    target_bit=3.0,
+    enable_fused_groups=False,
+)
+
+runner = Runner(
+    model_config=model_config,
+    quantizer=autobit,
+    qep=True,
+)
+runner.run()
+```
+
+All candidates must support QEP. This does not add support for mixed-precision
+vLLM export with JointQ candidates. QEP still cannot be combined with
+`CalibrationConfig.batch_size` (chunked calibration).
+
+For architecture-aware QEP on MoE models, expert layers retain the existing
+no-weight-correction policy because routing can select different tokens in the
+original and partially quantized models. Observed experts can be quantized with
+JointQ; unobserved experts are skipped with a warning for JointQ and AutoBit
+configurations with JointQ assignments. The existing RTN fallback for GPTQ-only
+quantizers is unchanged.
+
 ## Parameters
 
 | Parameter                 | Type        | Description                                      | Default              |

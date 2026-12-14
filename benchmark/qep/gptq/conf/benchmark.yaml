@@ -1,0 +1,27 @@
+model_path: ???
+model_device: cuda:0
+bits: 4
+group_size: 128
+output_dir: results/${now:%Y%m%d-%H%M%S-%f}_${bits}bit_g${group_size}
+
+calibration:
+  max_length: 2048
+  num_calibration_samples: 1024
+  strategy: drop_rand
+  seed: 0
+
+qep:
+  general: false
+  percdamp: 0.01
+  perccorr: 0.5
+
+calc_ppl: true
+calc_original_ppl: true
+calc_acc: true
+calc_original_acc: true
+
+hydra:
+  run:
+    dir: ${output_dir}
+  job:
+    chdir: true

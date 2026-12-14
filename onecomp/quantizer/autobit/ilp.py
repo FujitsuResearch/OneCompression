@@ -13,7 +13,11 @@ from ortools.linear_solver import pywraplp
 
 from onecomp.quantizer.autobit.activation_stats import collect_activation_stats_blockwise
 from onecomp.quantizer.rtn.quantizer import pseudo_quantize_tensor
-from onecomp.utils import effective_bits_for_quantizer, raw_bits_for_quantizer
+from onecomp.utils import (
+    effective_bits_for_quantizer,
+    group_size_for_quantizer,
+    raw_bits_for_quantizer,
+)
 
 
 def assign_by_ilp(quantizer, model, *, use_activation=False):
@@ -56,9 +60,7 @@ def assign_by_ilp(quantizer, model, *, use_activation=False):
             "Each child quantizer must have a 'wbits', 'bits', "
             "or 'target_bits' attribute."
         )
-    group_sizes = [
-        getattr(q, "groupsize", getattr(q, "group_size", -1)) or -1 for q in quantizer.quantizers
-    ]
+    group_sizes = [group_size_for_quantizer(candidate) for candidate in quantizer.quantizers]
     eff_matrix = _effective_bits_matrix(quantizer.quantizers, candidates)
     n_modules = len(candidates)
 
@@ -244,12 +246,11 @@ def _rtn_errors(weight, quantizers, logger, *, a_diag=None, b_diag=None):
     errors = []
     for q in quantizers:
         bits = raw_bits_for_quantizer(q)
-        gs = getattr(q, "groupsize", None)
-        if gs is None:
+        gs = group_size_for_quantizer(q)
+        if not hasattr(q, "groupsize") and not hasattr(q, "group_size"):
             logger.warning(
                 f"Group size is not set for quantizer {q.name}, use default groupsize -1"
             )
-            gs = -1
         w_deq, *_ = pseudo_quantize_tensor(w, n_bit=bits, q_group_size=gs)
         dw = w - w_deq
         if use_activation:

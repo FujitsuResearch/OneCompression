@@ -1,5 +1,87 @@
 # Change log
 
+## [v1.5.0] 2026-12-10
+
+### Quantization and Loading
+
+- Added QEP support for JointQ in both generic and architecture-aware
+  runners, including AutoBit with JointQ candidates when fused-layer constraints
+  are disabled. JointQ optimizes QEP-corrected weights using undamped input
+  statistics; its existing regularization and retry behavior are preserved.
+- Architecture-aware QEP now accumulates statistics in the quantizer's configured
+  precision and forwards token counts to JointQ, including observed MoE experts.
+  AutoBit promotes statistics precision across its candidates. GPTQ-only defaults
+  and the existing MoE no-correction and unobserved-expert policies are unchanged.
+
+- `load_quantized_model()` can stream supported Llama and Qwen3 GPTQ and mixed GPTQ
+  safetensors checkpoints one tensor at a time to the target device. The default
+  `load_strategy="auto"` warns and falls back to the legacy loader for unsupported
+  checkpoints; `"streaming"` raises `onecomp.StreamingUnsupportedError` instead,
+  and `"legacy"` selects the previous loader. Requires Accelerate 1.9.0 or later.
+  See [low-memory loading](docs/api/quantized_model_loader.md#low-memory-loading).
+- Removed explicit per-layer `gc.collect()` calls from GPTQ, RTN, DBF, MDBF, ARB,
+  CQ, QBB, QuIP and OneBit quantization to avoid repeatedly scanning Python objects.
+- `GlobalPTQ` and `GlobalPTQDistributed` now accept ordered `TrainingExtension`
+  hooks and a `training_state_factory`, and expose public quantization module views.
+  Single-device best states can include extension-owned inference values through
+  `snapshot_evaluation_state()` and `restore_evaluation_state()`.
+- The [MCP server](docs/user-guide/mcp-server.md) (`onecomp-mcp`) exposes memory estimates, recipe recommendations,
+  quantization, WikiText-2 evaluation and vLLM launch arguments as tools. Memory
+  estimates and launch arguments use the model configuration without loading weights.
+
+### Agent Context Compaction
+
+- [ARC](docs/user-guide/arc-compaction.md) replaces long tool outputs in the agent's
+  history with compact citations. The original output stays in SQLite so the agent
+  can search it or retrieve exact lines without bringing the whole output back into context.
+- `onecomp-arc install` sets up hooks for Claude Code and Codex. ARC also supports
+  OpenCode, the Claude Agent SDK, OpenHands and MCP clients. See the [integration examples](example/compaction/).
+- The hooks, recall command and `onecomp-mcp --compaction-only` run without PyTorch
+  or the quantization stack.
+
+### Reasoning Compression
+
+- [Reasoning compression](docs/user-guide/reasoning-compression.md) is disabled by
+  default. Set a fixed or prompt-based reasoning budget, or choose a stopping policy:
+  ThinkBrake checks the end-of-thinking token at reasoning boundaries, DEER checks
+  trial-answer confidence, and Stability checks whether successive trial answers agree.
+  `asag_reference` combines confidence with attention-entropy convergence.
+- The [Transformers backend](example/example_reasoning_compression.py) supports all policies.
+  With vLLM 0.21, budgets and ThinkBrake use a logits processor; trial-answer policies
+  use the [offline adapter](example/vllm_inference/example_reasoning_vllm_inference.py).
+  ASAG modes that need attention weights also require a matching eager Transformers model.
+
+### Bug Fixes
+
+- **AutoBit:** RTN error estimates now use each JointQ candidate's `group_size`
+  instead of treating grouped candidates as per-channel.
+- **Global PTQ:** Restoring the best evaluation state or rolling back distributed
+  training no longer overwrites the restored weights with stale training values.
+- **GemLite:** Quantized model evaluation now falls back to PyTorch with GemLite
+  0.5.x and Triton 3.8 or later instead of raising `TypeError`.
+
+### Evaluation and Documentation
+
+- Replaced the Llama-specific QEP benchmark with [symmetric GPTQ and JointQ
+  benchmarks](benchmark/qep/) and added a [JointQ + QEP example](example/example_qep_jointq.py).
+  The [JointQ guide](docs/algorithms/jointq.md) lists opt-in per-layer regularization
+  settings for 3- and 4-bit runs **without QEP**. [With QEP](docs/algorithms/qep.md#jointq),
+  the recommendation is to disable both regularization and its automatic retry.
+- Added a [compaction benchmark](benchmark/compaction/) for real tool output.
+  On eight LogHub logs totaling 2,079,045 characters, the compacted request was
+  6,392 characters and every archived log was recovered exactly.
+- Documented [Global PTQ extension recovery](docs/user-guide/post-process.md) after partial preparation failures.
+- Linked the [ThinkBrake, DEER and ASAG papers](docs/reasoning-compression/papers.md)
+  and documented their decision equations and where the reference policies differ
+  from the published experiments.
+
+### Tests and CI
+
+- Added regression tests for JointQ with QEP, streaming checkpoint loads, Global PTQ
+  recovery and reasoning compression. Core CI includes the JointQ QEP and reasoning suites.
+- Compaction CI tests ARC and MCP, checks the wheel contents, and runs the installed
+  ARC and MCP commands without the quantization stack.
+
 ## [v1.4.3] 2026-11-19
 
 ### Bug Fixes

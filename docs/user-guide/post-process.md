@@ -280,6 +280,121 @@ with the same defaults as above, but does not accept `student_device`.
 
 See the [API Reference](../api/post_process.md) for the full parameter list.
 
+### Public training extensions
+
+Both `GlobalPTQ` and `GlobalPTQDistributed` accept runtime-only customization
+through the public `onecomp.post_process` API:
+
+- `training_extensions=(first, second)` composes `TrainingExtension` instances
+    in declaration order. The optional singular `training_extension` is prepended
+    to that tuple when both arguments are supplied.
+- `training_state_factory(default_state, module_states)` returns a
+    `QuantizationTrainingState` implementing or decorating the quantization
+    lifecycle. Use `QuantizationModuleState.name`, `.module`, and `.values` rather
+    than private quantizer attributes. The values mapping is read-only, not its
+    tensors; it may be empty before setup or for some methods.
+
+Dependencies should point toward these Lab public contracts: external
+customizations consume the API; Lab does not import their implementations.
+These runtime objects are not persisted in post-process configuration metadata.
+`TrainingContext` supplies the existing model, method, device, ranks, world size,
+and sample batches. Optional hooks default to no-ops (or pass-through parameter
+groups); implement the hooks needed to own, restore, and clean up every value
+your extension changes. `additional_loss()` contributes only during training,
+not baseline or acceptance evaluation. At most one extension may control the
+optimizer step; this requires `grad_accum_steps=1` in `GlobalPTQ` and is not
+supported by `GlobalPTQDistributed`.
+
+#### Lifecycle and snapshots
+
+Quantization setup and its parameter-group update run before extension setup.
+Each extension then runs `setup()`, `snapshot_state()`, and
+`update_parameter_groups()` in declaration order. The two snapshot contracts
+serve different purposes:
+
+- `snapshot_state()` / `restore_state()` capture extension-owned initial
+    rollback values, not the best evaluation. Because the snapshot is taken after
+    `setup()`, setup must retain any pre-setup values that rollback needs.
+- `snapshot_evaluation_state()` / `restore_evaluation_state()` capture and
+    restore extension-owned **inference** values from a prepared evaluation.
+    Return detached, independently owned copies, not mutable evaluation backups,
+    live tensors, optimizer state, or a training checkpoint. Quantization inference
+    values are snapshotted separately by Lab. These hooks are optional no-ops for
+    existing extensions, but an extension that changes inference values must
+    implement its own snapshot and restore behavior.
+
+Evaluation preparation calls extensions in declaration order, then quantization
+`prepare_evaluation()`. A normal evaluation resumes quantization first, then
+extensions in reverse order. If an extension's `prepare_evaluation()` raises,
+Lab calls `resume_training()` on that extension first, then on previously
+prepared extensions in reverse order. Extensions whose preparation was never
+attempted are skipped. Implement `resume_training()` so it can restore training
+state even when preparation completed only partially.
+
+Single-device `GlobalPTQ` still selects the best periodic evaluation that
+strictly improves the initial KL. It restores the quantization inference snapshot
+first, restores extension evaluation snapshots in declaration order, then calls
+extension `commit_evaluation()` in reverse order. This path does **not** call
+quantization `commit()`: doing so could overwrite the accepted inference snapshot
+with stale training values. `restore_evaluation_state()` must not start another
+evaluation or rematerialize newer training values; `commit_evaluation()` must
+discard temporary backups while retaining the accepted inference values.
+Quantization cleanup and extension cleanup complete before the single-device
+final KL evaluation, so cleanup must preserve those accepted values.
+
+Distributed selection is unchanged: `GlobalPTQDistributed` compares the final
+evaluation with the initial baseline, rather than selecting the best periodic
+snapshot. On acceptance it retains prepared extension values through reverse-order
+`commit_evaluation()` and commits quantization training values. On rejection
+(including a non-finite final loss), it first unwinds evaluation (quantization,
+then extensions in reverse order), then rolls quantization back. This rollback
+is terminal: no subsequent evaluation unwind or training restart may reattach
+stale training values. Extension initial states are restored before cleanup.
+
+Non-committed outcomes restore saved extension initial states in reverse order;
+extension `cleanup(context, outcome)` also runs in reverse order, with a
+`TrainingOutcome` of `COMMITTED`, `ROLLED_BACK`, `FAILED`, or `SKIPPED` as
+applicable. Cleanup must tolerate partially completed setup, including a failed
+`setup()` for which no snapshot exists. Custom quantization states must likewise
+support rollback and cleanup after partial setup, and snapshots may validly be
+`None`. Keep the state factory pure and exception-safe: if it raises before
+returning a state, Lab cannot roll back mutations made inside the factory.
+Completed training returns the model on CPU, in evaluation mode, with parameters
+frozen (`requires_grad=False`).
+
+#### Minimal extension
+
+This example preserves an optional, existing model buffer named
+`extension_value`; it neither creates a buffer nor changes quantization internals.
+An extension that updates this buffer during training can use the same copy
+logic for initial rollback and accepted inference snapshots.
+
+```python
+import torch
+from onecomp.post_process import GlobalPTQ, TrainingExtension
+
+
+class BufferState(TrainingExtension):
+        def snapshot_state(self, context):
+                value = dict(context.model.named_buffers()).get("extension_value")
+                return None if value is None else value.detach().cpu().clone()
+
+        def restore_state(self, context, state):
+                if state is not None:
+                        value = dict(context.model.named_buffers())["extension_value"]
+                        with torch.no_grad():
+                                value.copy_(state.to(value))
+
+        def snapshot_evaluation_state(self, context):
+                return self.snapshot_state(context)
+
+        def restore_evaluation_state(self, context, state):
+                self.restore_state(context, state)
+
+
+global_ptq = GlobalPTQ(training_extensions=(BufferState(),))
+```
+
 !!! info "Save / Load"
     GlobalPTQ and GlobalPTQDistributed update quantized-layer buffers without
     introducing custom module types, so optimised models can be saved with

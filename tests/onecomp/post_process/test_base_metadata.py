@@ -54,6 +54,22 @@ class _NonSerializableFieldProcess(PostQuantizationProcess):
         pass
 
 
+class _UncopyableValue:
+    def __deepcopy__(self, memo):  # pragma: no cover - should not be called
+        raise AssertionError("runtime-only value must not be copied")
+
+
+@dataclass
+class _RuntimeOnlyFieldProcess(PostQuantizationProcess):
+    runtime_state: object = field(
+        default_factory=_UncopyableValue,
+        metadata={"persist": False},
+    )
+
+    def _run(self, quantized_model, model_config) -> None:  # pragma: no cover
+        pass
+
+
 @dataclass
 class _InnerConfig:
     alpha: int = 1
@@ -63,6 +79,18 @@ class _InnerConfig:
 @dataclass
 class _NestedFieldProcess(PostQuantizationProcess):
     inner: _InnerConfig = field(default_factory=_InnerConfig)
+
+    def _run(self, quantized_model, model_config) -> None:  # pragma: no cover
+        pass
+
+
+@dataclass
+class _NestedContainerProcess(PostQuantizationProcess):
+    inner_list: list[_InnerConfig] = field(default_factory=lambda: [_InnerConfig(alpha=2)])
+    inner_tuple: tuple[_InnerConfig, ...] = (_InnerConfig(alpha=3),)
+    inner_dict: dict[str, _InnerConfig] = field(
+        default_factory=lambda: {"entry": _InnerConfig(alpha=4)}
+    )
 
     def _run(self, quantized_model, model_config) -> None:  # pragma: no cover
         pass
@@ -127,6 +155,12 @@ def test_non_serializable_field_is_coerced_to_string():
     assert isinstance(metadata["config"]["payload"], str)
 
 
+def test_runtime_only_field_is_excluded_without_copying():
+    """Runtime-only dataclass fields are absent from persisted metadata."""
+    metadata = _RuntimeOnlyFieldProcess().build_metadata()
+    assert "runtime_state" not in metadata["config"]
+
+
 def test_metadata_is_json_serializable():
     """The whole metadata dict is ``json.dumps``-able."""
     metadata = _NonSerializableFieldProcess().build_metadata()
@@ -138,6 +172,15 @@ def test_nested_dataclass_field_is_expanded():
     """A nested dataclass field is recorded as a dict."""
     metadata = _NestedFieldProcess(inner=_InnerConfig(alpha=9, beta="y")).build_metadata()
     assert metadata["config"]["inner"] == {"alpha": 9, "beta": "y"}
+
+
+def test_nested_dataclasses_in_containers_are_expanded():
+    """Nested dataclasses retain the recursive ``asdict`` metadata shape."""
+    metadata = _NestedContainerProcess().build_metadata()
+
+    assert metadata["config"]["inner_list"] == [{"alpha": 2, "beta": "x"}]
+    assert metadata["config"]["inner_tuple"] == [{"alpha": 3, "beta": "x"}]
+    assert metadata["config"]["inner_dict"] == {"entry": {"alpha": 4, "beta": "x"}}
 
 
 # ---------------------------------------------------------------------------

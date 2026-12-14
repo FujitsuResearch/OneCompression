@@ -25,7 +25,9 @@ from onecomp.qep._quantize_with_qep_arch import (
     forward_input,
     run_quantize_with_qep_arch,
 )
+from onecomp.quantizer.autobit import AutoBitQuantizer
 from onecomp.quantizer.gptq import GPTQ
+from onecomp.quantizer.jointq import JointQ
 
 # in_features of every expert Linear must be divisible by the 4-bit pack factor
 # (32 // 4 == 8): gate/up consume HIDDEN, down consumes INTERMEDIATE.
@@ -137,6 +139,65 @@ def _names_for_expert(model, idx):
         for name, mod in model.named_modules()
         if isinstance(mod, nn.Linear) and f"experts.{idx}." in name
     ]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_jointq_quantizes_observed_experts_and_skips_unobserved(monkeypatch, caplog, mixed):
+    torch.manual_seed(0)
+    model = _ToyModel()
+    quantizer = JointQ(
+        bits=4,
+        group_size=4,
+        enable_clip_optimize=False,
+        regularization_lambda=0.01,
+        regularization_mode="identity",
+        include_layer_keywords=["experts"],
+    )
+    if mixed:
+        quantizer.include_layer_keywords = ["experts.1.", "experts.2."]
+        quantizer = AutoBitQuantizer(
+            quantizers=[
+                GPTQ(wbits=4, groupsize=4, include_layer_keywords=["experts.0."]),
+                quantizer,
+            ],
+            assignment_strategy="manual",
+            enable_fused_groups=False,
+            auto_dbf=False,
+        )
+    unobserved_weights = {
+        name: module.weight.detach().clone()
+        for name, module in model.named_modules()
+        if name in _names_for_expert(model, 2)
+    }
+    monkeypatch.setattr(
+        "onecomp.qep._quantize_with_qep_arch.prepare_calibration_dataset",
+        _fake_prepare_calibration_dataset,
+    )
+    run_quantize_with_qep_arch(
+        model_config=_FakeModelConfig(model),
+        quantizer=quantizer,
+        qep_config=QEPConfig(device="cpu"),
+        calibration_config=None,
+        report_progress=False,
+    )
+
+    assert set(quantizer.results) == set(_names_for_expert(model, 0) + _names_for_expert(model, 1))
+    for name, module in model.named_modules():
+        if name in unobserved_weights:
+            torch.testing.assert_close(module.weight, unobserved_weights[name], rtol=0, atol=0)
+        elif name in quantizer.results:
+            expected = quantizer.results[name].compute_dequantized_weight().to(module.weight)
+            assert torch.isfinite(expected).all()
+            torch.testing.assert_close(module.weight, expected, rtol=0, atol=0)
+    assert not any(
+        "Failed to compute dequantized weight" in record.message for record in caplog.records
+    )
+    assert (
+        sum(
+            "no tokens during calibration; skipping" in record.message for record in caplog.records
+        )
+        == 3
+    )
 
 
 def _is_rtn_fallback(quantizer, name):
