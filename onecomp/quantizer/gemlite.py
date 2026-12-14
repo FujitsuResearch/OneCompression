@@ -9,20 +9,34 @@ Copyright 2025-2026 Fujitsu Ltd.
 Author: Keiji Kimura
 """
 
+import warnings
+from importlib.metadata import version
 from typing import Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from packaging.version import Version
 
 # Optional GemLite/HQQ imports
 HAS_GEMLITE = False
 if torch.cuda.is_available():
     try:
-        from gemlite.core import DType, GemLiteLinearTriton
-        from hqq.core.quantize import BaseQuantizeConfig, HQQLinear
+        from triton import __version__ as triton_version
 
-        HAS_GEMLITE = True
+        gemlite_version = version("gemlite")
+        # Triton 3.8+ needs a list from the autotuner's early config pruner.
+        # GemLite before 0.6 returns a generator, which fails on first inference.
+        if Version(triton_version).release >= (3, 8) and Version(gemlite_version) < Version("0.6"):
+            warnings.warn(
+                f"GemLite {gemlite_version} is incompatible with Triton {triton_version}. "
+                "Using the standard PyTorch implementation. Install GemLite >= 0.6 for acceleration."
+            )
+        else:
+            from gemlite.core import DType, GemLiteLinearTriton
+            from hqq.core.quantize import BaseQuantizeConfig, HQQLinear
+
+            HAS_GEMLITE = True
     except (ImportError, AttributeError, AssertionError):
         pass
 
@@ -131,8 +145,6 @@ def create_gemlite_linear(
         return gemlite_linear.to(device)
 
     except Exception as e:
-        import warnings
-
         warnings.warn(
             f"GemLite initialization failed: {e}. Falling back to standard implementation."
         )

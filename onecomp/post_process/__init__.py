@@ -16,13 +16,28 @@ from .post_process_lora_sft import (
     PostProcessLoraTeacherOnlySFT,
     PostProcessLoraTeacherSFT,
 )
+from .quantization_training_state import (
+    QuantizationModuleState,
+    QuantizationTrainingState,
+    QuantizationTrainingStateFactory,
+    decorate_quantization_training_state,
+)
 from .router_fine_tuning import RouterFineTuning
+from .training_extension import TrainingContext, TrainingExtension, TrainingOutcome, TrainingPhase
 
 __all__ = [
     "PostQuantizationProcess",
     "BlockWisePTQ",
     "GlobalPTQ",
     "GlobalPTQDistributed",
+    "QuantizationModuleState",
+    "QuantizationTrainingState",
+    "QuantizationTrainingStateFactory",
+    "decorate_quantization_training_state",
+    "TrainingContext",
+    "TrainingExtension",
+    "TrainingOutcome",
+    "TrainingPhase",
     "PostProcessLoraSFT",
     "PostProcessLoraTeacherOnlySFT",
     "PostProcessLoraTeacherSFT",

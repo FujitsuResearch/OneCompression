@@ -143,9 +143,9 @@ class Quantizer(metaclass=ABCMeta):
       Hessian is needed; quantize_layer then also receives ``nsamples``
     - Set flag_xtx to True if X^T X is needed instead of the Hessian;
       quantizers that implement it directly (e.g. JointQ) accept
-      precomputed ``matrix_XX`` / ``dim_n``, which only the chunked
-      quantization path supplies, while the other paths pass input
-      activations for quantize_layer to build X^T X itself
+            precomputed ``matrix_XX`` / ``dim_n``, supplied by chunked
+            quantization and activation-free QEP; other paths pass input
+            activations for quantize_layer to build X^T X itself
 
     Examples:
         # Example 1: Exclude lm_head (default behavior)
@@ -278,7 +278,8 @@ class Quantizer(metaclass=ABCMeta):
             delta_hatX (torch.Tensor): The cross-term matrix
             nsamples (int, optional): Number of samples used to compute
                 ``hessian``. Required when the caller passes a precomputed
-                ``hessian`` and the quantizer has ``flag_nsamples=True``.
+                ``hessian`` and the quantizer has ``flag_nsamples=True``,
+                or uses ``flag_xtx=True`` without input activations.
                 Otherwise inferred from ``calculate_hessian()``.
         """
 
@@ -289,6 +290,17 @@ class Quantizer(metaclass=ABCMeta):
         # Calculate the Hessian matrix
         if hessian is None and self.flag_hessian:
             hessian, nsamples = self.calculate_hessian(module, quant_input_activation)
+
+        if hessian is not None:
+            hessian = hessian.to(dtype=self.hessian_dtype)
+        extra_kwargs = {}
+        if self.flag_xtx and quant_input_activation is None:
+            if hessian is None:
+                raise ValueError("QEP requires input activations or a precomputed Hessian.")
+            if isinstance(nsamples, bool) or not isinstance(nsamples, int) or nsamples <= 0:
+                raise ValueError("QEP with precomputed X^T X requires positive integer nsamples.")
+            extra_kwargs["matrix_XX"] = hessian * (nsamples / 2)
+            extra_kwargs["dim_n"] = nsamples
 
         # Adjust the weights to be quantized
         if delta_hatX is not None or original_input_activation is not None:
@@ -305,7 +317,6 @@ class Quantizer(metaclass=ABCMeta):
             empty_cache(module.weight.device)
 
         self.logger.debug("Quantizing layer: %s", name)
-        extra_kwargs = {}
         if self.flag_nsamples:
             extra_kwargs["nsamples"] = nsamples
         result = self.quantize_layer(
@@ -384,7 +395,7 @@ class Quantizer(metaclass=ABCMeta):
         if original_hessian is None:
             hessian, _ = self.calculate_hessian(module, quant_input_activation)
         else:
-            hessian = original_hessian.clone()
+            hessian = original_hessian.to(device=weight.device, dtype=weight.dtype).clone()
 
         # Calculate delta^T hat_X
         if original_delta_hatX is None:
@@ -392,7 +403,7 @@ class Quantizer(metaclass=ABCMeta):
                 module, quant_input_activation, original_input_activation
             )
         else:
-            delta_hatX = original_delta_hatX.clone()
+            delta_hatX = original_delta_hatX.to(device=weight.device, dtype=weight.dtype).clone()
 
         # Dead columns guard
         dead = torch.diag(hessian) == 0
@@ -448,7 +459,7 @@ class Quantizer(metaclass=ABCMeta):
         ``calculate_hessian()`` (or supplied by the caller) only for those
         quantizers. Quantizers that implement ``flag_xtx=True`` directly
         (e.g. JointQ) additionally accept ``matrix_XX`` / ``dim_n``, which only
-        the chunked quantization path supplies; the other paths pass input
+        chunked quantization and activation-free QEP supply; other paths pass input
         activations instead, leaving quantize_layer to build X^T X itself.
 
         Returns:

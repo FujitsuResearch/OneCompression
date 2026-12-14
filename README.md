@@ -47,6 +47,8 @@ Full documentation is available at **[https://FujitsuResearch.github.io/OneCompr
 - **Web Dashboard (HPC)**: A browser-based dashboard for launching quantization jobs, deploying models, and validating chat-based inference in HPC environments. See [dashboard/README.md](dashboard/README.md) for details.
 - **GGUF Export & Hugging Face Hub Integration**: Convert models to the GGUF v3 format (F16) for llama.cpp/Ollama with a dependency-free built-in writer, generate model cards with quantization recipes and evaluation results, and push save directories to the Hugging Face Hub. Supports Llama (SentencePiece or Llama-3-style BPE) and Qwen2 (BPE) architectures, including multi-EOS stop-token mapping. See the [GGUF Export guide](https://FujitsuResearch.github.io/OneCompression/user-guide/gguf-export/).
 - **OpenVINO Export**: Export supported OneComp GPTQ 4-bit text-generation checkpoints to OpenVINO IR using an isolated, dependency-locked OpenVINO 2026.3.1 environment and conversion example. Checkpoint metadata is normalized in a temporary copy without modifying the source. See the [OpenVINO export guide](envs/openvino/README.md).
+- **Addressable Recall Compaction (ARC)**: Replace long tool outputs in an agent's history with compact references. The agent can search the original output in SQLite and retrieve exact lines without reloading the entire result. See [Agent Context Compaction](#agent-context-compaction).
+- **Reasoning Compression**: Set a reasoning token budget per request or use a stopping policy to decide when the model should move from reasoning to its final answer. Disabled by default; see the [reasoning compression guide](docs/user-guide/reasoning-compression.md) for Transformers and vLLM support.
 - (TBD)
 
 ## 🤖 Supported Models
@@ -65,6 +67,20 @@ Other Hugging Face-compatible models may work but are currently untested.
 
 
 > **Note:** Support for additional architectures is planned. Contributions and test reports are welcome.
+
+## Agent Context Compaction
+
+`onecomp.compaction` provides a production `formal-v1` profile: every tool
+occurrence commits transactionally to a private SQLite archive, receives a
+fixed-width ID, and can be recovered exactly: search every line, read a line
+range, or use bounded full, chunk, or range recall. `CompactionRunner` works
+standalone; `onecomp-arc install` sets up Claude Code and Codex in one command,
+and authenticated MCP sessions, provider-boundary guards, the Claude Agent SDK
+(`with_arc`), an OpenHands condenser with recall tools, and a generated OpenCode
+plugin integrate it with other agent hosts. Single-run reports and dashboards never include
+observation bodies. See the
+[compaction guide](docs/user-guide/arc-compaction.md) and
+[MCP guide](docs/user-guide/mcp-server.md).
 
 ## 🔧 Installation
 
@@ -299,6 +315,7 @@ See [`notebook/README.md`](./notebook/README.md) for local setup, or the
 | | [example_qep_gptq.py](./example/example_qep_gptq.py) | GPTQ + QEP (error propagation) |
 | | [example_lpcd_gptq.py](./example/example_lpcd_gptq.py) | GPTQ + QEP + LPCD quantization |
 | | [example_jointq.py](./example/example_jointq.py) | JointQ quantization |
+| | [example_qep_jointq.py](./example/example_qep_jointq.py) | JointQ + QEP (error propagation) |
 | | [example_mdbf.py](./example/example_mdbf.py) | MDBF quantization |
 | | [example_autobit.py](./example/example_autobit.py) | AutoBit mixed-precision quantization |
 | | [example_auto_run.py](./example/example_auto_run.py) | AutoBit with automatic VRAM estimation |
@@ -328,6 +345,12 @@ See [`notebook/README.md`](./notebook/README.md) for local setup, or the
 | CPU Inference | [example_gptq_gguf_cpu.py](./example/cpu_inference/example_gptq_gguf_cpu.py) | Export GPTQ quantized models to GGUF and run CPU inference |
 | | [example_mixed_gptq_gguf_cpu.py](./example/cpu_inference/example_mixed_gptq_gguf_cpu.py) | Export Mixed-GPTQ quantized models to GGUF and run CPU inference |
 | | [example_serve_cpu.py](./example/cpu_inference/example_serve_cpu.py) | Serve a GGUF model with llama.cpp on CPU |
+| MCP | [example_mcp_client.py](./example/example_mcp_client.py) | Minimal stdio JSON-RPC client for MCP tool calls |
+| Context Compaction | [example_arc_engine.py](./example/compaction/example_arc_engine.py) | Minimal LLM-free agent loop with exact observation recall |
+| | [example_claude_agent_sdk.py](./example/compaction/example_claude_agent_sdk.py) | Claude Agent SDK application whose long shell results are archived and searched (`with_arc`) |
+| | [example_openhands_condenser.py](./example/compaction/example_openhands_condenser.py) | OpenHands SDK agent with the ARC condenser and its recall tools |
+| Reasoning Compression | [example_reasoning_compression.py](./example/example_reasoning_compression.py) | Compare none / fixed / prompt_budget / ThinkBrake / DEER / stability reasoning policies with the Transformers reference backend |
+| | [example_reasoning_vllm_inference.py](./example/vllm_inference/example_reasoning_vllm_inference.py) | Per-request reasoning compression policies in a vLLM batch |
 
 ## 🔌 vLLM Inference
 
@@ -367,6 +390,14 @@ See the [GPT-OSS guide](docs/user-guide/gptoss.md) for HF save/load, patch detai
 - For security vulnerabilities, please **do not** open a public Issue. See our [Security Policy](./SECURITY.md) for how to report them privately.
 - For collaborations, partnerships, and other inquiries, please contact us at [contact-onecompression@cs.jp.fujitsu.com](mailto:contact-onecompression@cs.jp.fujitsu.com).
 
+## Benchmarks
+
+The deterministic CPU-only formal compaction benchmark is in
+[`benchmark/compaction`](benchmark/compaction/README.md). It measures real host
+history replacement, final provider-budget coverage, catalog completeness,
+exact reconstruction, checksums, latency, and generates a body-free run
+dashboard.
+
 ## 📄 License
 
 OneComp is licensed under the [MIT License](./LICENSE).
@@ -380,7 +411,7 @@ terms of the installed versions as well.
 
 [OneComp technical report](https://arxiv.org/abs/2603.28845):
 
-```
+```bibtex
 @misc{ichikawa2026onecomponelinerevolutiongenerative,
       title={OneComp: One-Line Revolution for Generative AI Model Compression}, 
       author={Yuma Ichikawa and Keiji Kimura and Akihiro Yoshida and Yudai Fujimoto and Hiroki Tokura and Yamato Arai and Yoshiyuki Ishii and Yusei Kawakami and Genki Shikada and Achille Jacquemond and Yoshihiko Fujisawa and Katsuki Fujisawa and Takumi Honda and Akira Sakai},
@@ -394,7 +425,7 @@ terms of the installed versions as well.
 
 [QEP (Quantization Error Propagation)](https://openreview.net/forum?id=a3l3K9khbL):
 
-```
+```bibtex
 @inproceedings{
 arai2025quantization,
 title={Quantization Error Propagation: Revisiting Layer-Wise Post-Training Quantization},
@@ -407,7 +438,7 @@ url={https://openreview.net/forum?id=a3l3K9khbL}
 
 [LPCD (Layer-Projected Coordinate Descent)](https://arxiv.org/abs/2512.01546):
 
-```
+```bibtex
 @article{ichikawa2025lpcd,
 title={LPCD: Unified Framework from Layer-Wise to Submodule Quantization},
 author={Yuma Ichikawa and Yudai Fujimoto and Akira Sakai},
@@ -419,7 +450,7 @@ url={https://arxiv.org/abs/2512.01546}
 
 [MDBF (Multi-Envelope Double Binary Factorization)](https://arxiv.org/abs/2512.24545):
 
-```
+```bibtex
 @misc{ichikawa2025bitsmultienvelopedoublebinary,
       title={More Than Bits: Multi-Envelope Double Binary Factorization for Extreme Quantization}, 
       author={Yuma Ichikawa and Yoshihiko Fujisawa and Yudai Fujimoto and Akira Sakai and Katsuki Fujisawa},
@@ -442,5 +473,19 @@ url={https://arxiv.org/abs/2512.01546}
       archivePrefix={arXiv},
       primaryClass={cs.LG},
       url={https://arxiv.org/abs/2611.20384},
+}
+```
+
+[ARC (Addressable Recall Compaction)](https://arxiv.org/abs/2607.25066):
+
+```bibtex
+@misc{dang2026addressablerecallcompactionlong,
+      title={Addressable Recall Compaction for Long Context-Window Control in AI Agents},
+      author={Thang Dang and Yuma Ichikawa and Sakina Fatima and Koichi Shirahata},
+      year={2026},
+      eprint={2607.25066},
+      archivePrefix={arXiv},
+      primaryClass={cs.AI},
+      url={https://arxiv.org/abs/2607.25066},
 }
 ```
