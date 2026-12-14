@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 
 from .__version__ import __version__
-from .calibration import CalibrationConfig, prepare_calibration_dataset
+from .calibration import CalibrationConfig, prepare_calibration_dataset, prepare_diffusion_calibration_dataset
 from .log import setup_logger
 from .lpcd import LPCDConfig
 from .model_config import ModelConfig
@@ -249,8 +249,13 @@ class Runner:
         3. Type check for ``quantizer`` / ``quantizers`` (must be ``Quantizer`` instances)
         4. At least one of them must be specified
         5. Parameter combination consistency check (see table below)
+        6. QEP support for the selected quantizer
+        7. Calibration dataset consistency when AutoBitQuantizer is used
+        8. MPS device restrictions on quantizers and chunked calibration
+        9. Diffusion model restrictions: all selected quantizers must be GPTQ
+           with at least 3 bits; QEP and LPCD are not supported
 
-        Valid parameter combinations:
+        Valid parameter combinations (subject to the additional restrictions above):
 
         ===========  ====  ================================
         quantizers   qep   calibration_config.batch_size
@@ -365,6 +370,39 @@ class Runner:
             for configured in self.quantizers or (self.quantizer,):
                 self._check_jointq_compatibility(configured)
 
+        # Diffusion validation: GPTQ with at least 3 bits; QEP and LPCD are unsupported.
+        if self.model_config.diffusion:
+            if self.quantizers is not None:
+                for i, q in enumerate(self.quantizers):
+                    if not isinstance(q, GPTQ):
+                        raise ValueError(
+                            f"quantizers[{i}] ({type(q).__name__}) is not supported for diffusion models. "
+                            "Only GPTQ quantization is supported."
+                        )
+                    elif q.wbits < 3:
+                        raise ValueError(
+                            "Diffusion models require at least 3-bit quantization."
+                        )
+            elif not isinstance(self.quantizer, GPTQ):
+                raise ValueError(
+                    "Diffusion models require GPTQ quantization."
+                )
+            else:
+                if self.quantizer.wbits < 3:
+                    raise ValueError(
+                        "Diffusion models require at least 3-bit quantization."
+                    )
+
+            if self.qep:
+                raise ValueError(
+                    "QEP is not supported for diffusion models."
+                )
+            if self.lpcd_config is not None:
+                raise ValueError(
+                    "LPCD is not supported for diffusion models."
+                )
+
+
     def _check_jointq_compatibility(self, quantizer):
         """Reject LPCD for JointQ and warn about regularization in the QEP path."""
         from .quantizer.jointq import JointQ
@@ -401,6 +439,7 @@ class Runner:
                     "unset for JointQ."
                 )
                 break
+
 
     def _exclude_moe_router_if_needed(self):
         """Exclude MoE router and shared-expert-gate layers from quantization.
@@ -981,6 +1020,15 @@ class Runner:
                 - "attention_mask": tensor of shape (num_chunks, max_length)
         """
         tokenizer = self.model_config.load_tokenizer()
+
+        if self.model_config.diffusion:
+            return prepare_diffusion_calibration_dataset(
+                tokenizer=tokenizer,
+                device=device,
+                calibration_config=self.calibration_config,
+                logger=self.logger,
+                model=model,
+            )
 
         return prepare_calibration_dataset(
             tokenizer=tokenizer,
@@ -2393,6 +2441,16 @@ class Runner:
         extra_save_kwargs = {"save_original_format": False} if num_experts > 0 else {}
 
         orig_model_config_for_restore = model.config
+
+        # LLaDA uses a legacy list, but Transformers 5 saving expects a dict
+        # even when tie_word_embeddings=False. This does not tie the weights.
+        if (
+            isinstance(getattr(model, "_tied_weights_keys", None), list)
+            and not model.config.tie_word_embeddings
+        ):
+            model._tied_weights_keys = {
+                "lm_head.weight": "model.word_embeddings.weight"
+            }
 
         try:
             save_state_dict = self._prepare_model_for_quantized_save(
