@@ -1,5 +1,7 @@
 # Change log
 
+## [v1.5.1] 2026-mm-dd
+
 ## [v1.5.0] 2026-12-10
 
 ### Quantization and Loading
