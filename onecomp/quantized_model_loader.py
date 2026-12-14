@@ -99,7 +99,12 @@ class QuantizedModelLoader:
         config_dict, quant_config = cls._load_config_and_quant_config(save_directory)
         if needs_bfloat16(save_directory):
             torch_dtype = torch.bfloat16
-        model = cls._build_empty_model_from_config(config_dict, torch_dtype)
+        model = cls._build_empty_model_from_config(
+            config_dict, torch_dtype,
+            save_directory=save_directory,
+            trust_remote_code=trust_remote_code,
+            local_files_only=local_files_only,
+        )
 
         # Load state_dict from safetensors
         state_dict = cls._load_state_dict_from_dir(save_directory)
@@ -537,20 +542,20 @@ class QuantizedModelLoader:
         cls,
         config_dict: Dict,
         torch_dtype: Optional[torch.dtype] = None,
+        *,
+        save_directory: Optional[str] = None,
+        trust_remote_code: bool = False,
+        local_files_only: bool = True,
     ) -> torch.nn.Module:
         """Build an empty CausalLM model from config_dict.
 
         Raises:
-            ValueError: If model_type is missing or not in CONFIG_MAPPING.
+            ValueError: If model_type cannot be resolved or custom code is not trusted.
         """
         clean_config = dict(config_dict)
         clean_config.pop("quantization_config", None)
 
         model_type = clean_config.get("model_type")
-        if not model_type or model_type not in CONFIG_MAPPING:
-            raise ValueError(
-                f"Cannot build config: model_type={model_type!r} not in CONFIG_MAPPING."
-            )
 
         # Default to the dtype recorded in config.json so the empty model
         # starts in the same dtype as the saved checkpoint.  This avoids
@@ -560,6 +565,35 @@ class QuantizedModelLoader:
         if torch_dtype is None:
             torch_dtype = cls._resolve_dtype_from_config(clean_config)
         dtype = torch_dtype if torch_dtype is not None else torch.float16
+        if not model_type or model_type not in CONFIG_MAPPING:
+            auto_map = clean_config.get("auto_map") or {}
+            if not (
+                save_directory
+                and auto_map.get("AutoConfig")
+                and auto_map.get("AutoModelForCausalLM")
+            ):
+                raise ValueError(
+                    f"Cannot build config: model_type={model_type!r} not in CONFIG_MAPPING."
+                )
+            if not trust_remote_code:
+                raise ValueError(
+                    f"Loading model_type={model_type!r} requires trust_remote_code=True."
+                )
+            from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+            # Resolve custom classes without passing Hub kwargs to the model.
+            config_cls = get_class_from_dynamic_module(
+                auto_map["AutoConfig"], save_directory, local_files_only=local_files_only
+            )
+            model_cls = get_class_from_dynamic_module(
+                auto_map["AutoModelForCausalLM"],
+                save_directory,
+                local_files_only=local_files_only,
+            )
+            model_config = config_cls.from_dict(clean_config)
+            model_config._name_or_path = save_directory
+            return model_cls._from_config(model_config, dtype=dtype)
+
         config_cls = CONFIG_MAPPING[model_type]
         model_config = config_cls.from_dict(clean_config)
         try:
