@@ -110,9 +110,16 @@ def benchmark(
     n_ctx: int = 2048,
     n_threads: Optional[int] = None,
     runs: int = 1,
+    n_gpu_layers: int = 0,
 ) -> List[BenchmarkResult]:
     """Convenience wrapper: load ``gguf_path`` and benchmark it ``runs`` times."""
     from onecomp.cpu.inference import LlamaCppModel
 
-    model = LlamaCppModel(gguf_path, n_ctx=n_ctx, n_threads=n_threads, logits_all=True)
+    model = LlamaCppModel(
+        gguf_path,
+        n_ctx=n_ctx,
+        n_threads=n_threads,
+        n_gpu_layers=n_gpu_layers,
+        logits_all=True,
+    )
     return [benchmark_model(model, prompt=prompt, gen_tokens=gen_tokens) for _ in range(runs)]

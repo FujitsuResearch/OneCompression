@@ -14,6 +14,9 @@ Examples:
     # CPU inference:
     onecomp-gguf run --gguf ./model.gguf --prompt "Fujitsu is"
 
+    # Offload all layers to the GPU (GPU-enabled llama-cpp-python build):
+    onecomp-gguf run --gguf ./model.gguf --prompt "Fujitsu is" --n-gpu-layers -1
+
     # Inspect per-tensor quant types / size:
     onecomp-gguf inspect --gguf ./model.gguf
 
@@ -35,6 +38,18 @@ import sys
 from logging import getLogger
 
 logger = getLogger(__name__)
+
+
+def _add_n_gpu_layers_arg(p):
+    p.add_argument(
+        "--n-gpu-layers",
+        type=int,
+        default=0,
+        help=(
+            "Layers to offload to the GPU (-1 = all). Requires a GPU-enabled "
+            "llama-cpp-python build (Metal / CUDA / Vulkan). Default 0 (CPU only)."
+        ),
+    )
 
 
 def _add_export_parser(sub):
@@ -65,6 +80,7 @@ def _add_run_parser(sub):
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--n-ctx", type=int, default=2048)
     p.add_argument("--n-threads", type=int, default=None)
+    _add_n_gpu_layers_arg(p)
     p.add_argument("--stream", action="store_true", help="Stream tokens as they are generated.")
     return p
 
@@ -86,6 +102,7 @@ def _add_ppl_parser(sub):
     p.add_argument("--n-ctx", type=int, default=512)
     p.add_argument("--stride", type=int, default=None)
     p.add_argument("--n-threads", type=int, default=None)
+    _add_n_gpu_layers_arg(p)
     return p
 
 
@@ -96,6 +113,7 @@ def _add_bench_parser(sub):
     p.add_argument("--gen-tokens", type=int, default=64)
     p.add_argument("--n-ctx", type=int, default=2048)
     p.add_argument("--n-threads", type=int, default=None)
+    _add_n_gpu_layers_arg(p)
     p.add_argument("--runs", type=int, default=1)
     return p
 
@@ -115,6 +133,7 @@ def _add_serve_parser(sub):
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--n-ctx", type=int, default=4096)
     p.add_argument("--n-threads", type=int, default=None)
+    _add_n_gpu_layers_arg(p)
     p.add_argument(
         "--mode",
         choices=["auto", "direct", "mixed", "fallback"],
@@ -158,7 +177,9 @@ def _cmd_export(args) -> int:
 def _cmd_run(args) -> int:
     from onecomp.cpu.inference import LlamaCppModel
 
-    model = LlamaCppModel(args.gguf, n_ctx=args.n_ctx, n_threads=args.n_threads)
+    model = LlamaCppModel(
+        args.gguf, n_ctx=args.n_ctx, n_threads=args.n_threads, n_gpu_layers=args.n_gpu_layers
+    )
     if args.stream:
         for piece in model.stream(
             args.prompt, max_tokens=args.max_tokens, temperature=args.temperature
@@ -192,7 +213,12 @@ def _cmd_ppl(args) -> int:
     else:
         text = args.text
     result = perplexity(
-        args.gguf, text, n_ctx=args.n_ctx, stride=args.stride, n_threads=args.n_threads
+        args.gguf,
+        text,
+        n_ctx=args.n_ctx,
+        stride=args.stride,
+        n_threads=args.n_threads,
+        n_gpu_layers=args.n_gpu_layers,
     )
     print(
         json.dumps(
@@ -217,6 +243,7 @@ def _cmd_bench(args) -> int:
         gen_tokens=args.gen_tokens,
         n_ctx=args.n_ctx,
         n_threads=args.n_threads,
+        n_gpu_layers=args.n_gpu_layers,
         runs=args.runs,
     )
     print(json.dumps([r.summary() for r in results], indent=2))
@@ -232,6 +259,7 @@ def _cmd_serve(args) -> int:
         port=args.port,
         n_ctx=args.n_ctx,
         n_threads=args.n_threads,
+        n_gpu_layers=args.n_gpu_layers,
         mode=args.mode,
         original_model=args.original_model,
         chat_format=args.chat_format,
