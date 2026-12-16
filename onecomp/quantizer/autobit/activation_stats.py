@@ -93,8 +93,10 @@ def collect_activation_stats_blockwise(
     """Collect the diagonals of the Gram and curvature matrices via block-wise processing.
 
     Each block, and the final norm and lm_head for the curvature, is on ``device`` only
-    while it is processed. For a model loaded on the CPU, the parameters then hold their
-    original CPU tensors again.
+    while it is processed. For a model loaded on the CPU, plain parameters then hold their
+    original CPU tensors again; other parameters, such as tensor subclasses, and tensors
+    that a module's own ``_apply`` moves come back as CPU copies. Registered buffers are
+    copied back to the CPU with any updates made during processing.
 
     Args:
         model (nn.Module): Causal LM to collect statistics for.
