@@ -8,8 +8,10 @@
   default of `Runner.auto_run`) now puts the parameters of each transformer block, the
   final norm and `lm_head` back on their original CPU tensors after collecting
   activation statistics, also on errors, instead of copying them back, so memory-mapped
-  weights stay memory-mapped. It no longer leaves weight gradients of the norm and
-  `lm_head` allocated either. Assignments and quantization results are unchanged.
+  weights stay memory-mapped. Parameters that are not plain `nn.Parameter` objects, such
+  as tensor subclasses, and tensors that a module's own `_apply` moves are still copied
+  back. It no longer leaves weight gradients of the norm and `lm_head` allocated either.
+  Assignments and quantization results are unchanged.
 
 ### Documentation
 
@@ -18,10 +20,12 @@
 ### Tests
 
 - Added tests that check AutoBit's activation statistics keep the original CPU
-  parameters and leave no gradients, with tied and untied `lm_head`. The helper that puts
-  them back is also tested with errors, gradients under the `torch.__future__` conversion
-  flags, buffers that the forward pass changes, an `lm_head` that holds the final norm,
-  and registration hooks.
+  parameters and leave no gradients, with tied and untied `lm_head`, and copy back a
+  jagged parameter and tensors that a module's own `_apply` moves, also of a module
+  added in the forward pass, while the other parameters and a tied `lm_head` stay as
+  they were. The helper that puts them back is also tested with errors, gradients under
+  the `torch.__future__` conversion flags, buffers that the forward pass changes, an
+  `lm_head` that holds the final norm, and registration hooks.
 
 ## [v1.5.0(WIP)+perf/release-processed-blocks] 2026-11-25
 
