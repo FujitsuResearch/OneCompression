@@ -22,7 +22,11 @@ from onecomp.quantizer.autobit.activation_stats import (
     _move_temporarily,
     collect_activation_stats_blockwise,
 )
-from tests.onecomp.fixtures.tiny_llama import make_random_calibration_inputs, make_tiny_llama
+from tests.onecomp.fixtures.tiny_llama import (
+    VOCAB_SIZE,
+    make_random_calibration_inputs,
+    make_tiny_llama,
+)
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 _CONVERSION_FLAGS = [
@@ -49,11 +53,39 @@ class _SharedWeightModule(nn.Module):
         self.second.weight = self.first.weight
 
 
-class _UnmovableModule(nn.Module):
+class _JaggedScale(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(
+            torch.nested.nested_tensor([torch.full((32,), 0.01)], layout=torch.jagged),
+            requires_grad=False,
+        )
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states + self.scale.values()
+
+
+class _OwnApplyOffset(nn.Module):
+    def __init__(self, size: int) -> None:
+        super().__init__()
+        self.offset = torch.full((size,), 0.01)
+
     def _apply(
         self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
     ) -> nn.Module:
-        raise RuntimeError("move failed")
+        super()._apply(fn, recurse)
+        self.offset = fn(self.offset)
+        return self
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states + self.offset
+
+
+class _OffsetAddedInForward(nn.Module):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not hasattr(self, "added"):
+            self.added = _OwnApplyOffset(hidden_states.shape[-1]).to(hidden_states.device)
+        return self.added(hidden_states)
 
 
 class _BufferUpdatingModule(nn.Module):
@@ -105,10 +137,35 @@ def _list_registered_parameters(module: nn.Module) -> dict[tuple[str, str], nn.P
     }
 
 
+def _add_extra_to_block_input(block: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    return (block.extra(args[0]), *args[1:]), kwargs
+
+
+def _collect_on_cuda(
+    model: nn.Module, monkeypatch: pytest.MonkeyPatch, use_curvature_b: bool = True
+) -> None:
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "onecomp.calibration.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+    candidates = [
+        (name, module)
+        for name, module in model.named_modules()
+        if isinstance(module, nn.Linear) and ".layers." in name
+    ]
+    collect_activation_stats_blockwise(
+        model,
+        candidates,
+        CalibrationConfig(num_calibration_samples=4, max_length=8),
+        use_curvature_b=use_curvature_b,
+        device="cuda",
+    )
+
+
 @pytest.mark.usefixtures("restore_module_conversion_flags")
 @pytest.mark.parametrize("fails_in", ["move", "body"])
 def test_move_temporarily_puts_back_the_original_parameters_when_moving_or_the_body_raises(
-    fails_in: str,
+    monkeypatch: pytest.MonkeyPatch, fails_in: str
 ) -> None:
     """An error while moving or in the body still restores the original, shared Parameters."""
     # Not under the swap flag: to("meta") would turn the original Parameters themselves into
@@ -116,7 +173,18 @@ def test_move_temporarily_puts_back_the_original_parameters_when_moving_or_the_b
     torch.__future__.set_swap_module_params_on_conversion(False)
     module = _SharedWeightModule()
     if fails_in == "move":
-        module.last = _UnmovableModule()
+        last_param = module.second.bias
+        move_tensor = torch.Tensor.to
+
+        def move_tensor_unless_last_param(
+            tensor: torch.Tensor, *args: object, **kwargs: object
+        ) -> torch.Tensor:
+            if tensor is last_param:
+                assert module.first.weight.is_meta
+                raise RuntimeError("move failed")
+            return move_tensor(tensor, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", move_tensor_unless_last_param)
     before = _list_registered_parameters(module)
     state_dict_keys = set(module.state_dict())
 
@@ -156,17 +224,29 @@ def test_move_temporarily_copies_gradients_back_to_the_cpu_when_the_body_raises(
 
 @requires_cuda
 @pytest.mark.usefixtures("restore_module_conversion_flags")
-@pytest.mark.parametrize(("overwrites_params", "swaps_params"), _CONVERSION_FLAGS)
+@pytest.mark.parametrize(
+    ("overwrites_params", "swaps_params", "beside_own_apply"),
+    [
+        pytest.param(False, False, False, id="default"),
+        pytest.param(True, False, False, id="overwrite_params_on_conversion"),
+        pytest.param(False, True, False, id="swap_params_on_conversion"),
+        pytest.param(False, True, True, id="swap_params_on_conversion-beside_own_apply"),
+    ],
+)
 def test_move_temporarily_keeps_the_gradients_when_moving_a_gradient_raises(
-    monkeypatch: pytest.MonkeyPatch, overwrites_params: bool, swaps_params: bool
+    monkeypatch: pytest.MonkeyPatch,
+    overwrites_params: bool,
+    swaps_params: bool,
+    beside_own_apply: bool,
 ) -> None:
-    """A move to the GPU that raises at the existing gradient of a Linear's bias leaves it on
-    the bias."""
+    """A move to the GPU that raises at the existing gradient of a Linear's bias, alone or
+    beside a module with its own ``_apply``, leaves the gradient on the bias."""
     torch.__future__.set_overwrite_module_params_on_conversion(overwrites_params)
     torch.__future__.set_swap_module_params_on_conversion(swaps_params)
-    module = nn.Linear(4, 4)
-    module.bias.grad = torch.ones(4)
-    bias_grad = module.bias.grad
+    linear = nn.Linear(4, 4)
+    module = nn.Sequential(linear, _OwnApplyOffset(4)) if beside_own_apply else linear
+    linear.bias.grad = torch.ones(4)
+    bias_grad = linear.bias.grad
     move_tensor = torch.Tensor.to
 
     def move_tensor_unless_bias_grad(
@@ -183,8 +263,8 @@ def test_move_temporarily_keeps_the_gradients_when_moving_a_gradient_raises(
             pass
 
     assert all(param.device.type == "cpu" for param in module.parameters())
-    assert module.bias.grad is not None
-    assert torch.equal(module.bias.grad, torch.ones(4))
+    assert linear.bias.grad is not None
+    assert torch.equal(linear.bias.grad, torch.ones(4))
 
 
 @requires_cuda
@@ -292,3 +372,74 @@ def test_collect_activation_stats_keeps_the_original_cpu_parameters_and_no_head_
     assert {n: t.data_ptr() for n, t in after.items()} == {n: p for n, (_, p, _) in before.items()}
     assert all(torch.equal(after[n], value) for n, (_, _, value) in before.items())
     assert all(p.grad is None for p in model.parameters())
+
+
+@requires_cuda
+@pytest.mark.parametrize("kind", ["jagged_parameter", "own_apply_tensor"])
+def test_collect_activation_stats_moves_back_state_beyond_plain_parameters(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """After collecting on CUDA for a tiny Llama whose first block adds the values of a jagged
+    Parameter, or a tensor that its own ``_apply`` moves, to its input, that state is on the
+    CPU, a CPU forward runs, and the block's plain Parameters keep their objects and storage."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    block = model.model.layers[0]
+    block.extra = _JaggedScale() if kind == "jagged_parameter" else _OwnApplyOffset(32)
+    block.register_forward_pre_hook(_add_extra_to_block_input, with_kwargs=True)
+    plain_params = {
+        name: (param, param.data_ptr())
+        for name, param in block.named_parameters()
+        if not name.startswith("extra.")
+    }
+
+    _collect_on_cuda(model, monkeypatch)
+
+    extra_state = block.extra.scale.values() if kind == "jagged_parameter" else block.extra.offset
+    assert extra_state.device.type == "cpu"
+    model(torch.randint(0, VOCAB_SIZE, (2, 8)))
+    after = dict(block.named_parameters())
+    assert all(after[name] is param for name, (param, _) in plain_params.items())
+    assert all(after[name].data_ptr() == ptr for name, (_, ptr) in plain_params.items())
+
+
+@requires_cuda
+def test_collect_activation_stats_moves_back_a_child_added_in_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the curvature, which would move each block a second time, a submodule with its
+    own ``_apply`` that the first block adds in its first forward pass ends up on the CPU, and a
+    CPU forward runs."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    block = model.model.layers[0]
+    block.extra = _OffsetAddedInForward()
+    block.register_forward_pre_hook(_add_extra_to_block_input, with_kwargs=True)
+
+    _collect_on_cuda(model, monkeypatch, use_curvature_b=False)
+
+    assert block.extra.added.offset.device.type == "cpu"
+    model(torch.randint(0, VOCAB_SIZE, (2, 8)))
+
+
+@requires_cuda
+@pytest.mark.usefixtures("restore_module_conversion_flags")
+def test_collect_activation_stats_keeps_a_tied_lm_head_when_the_norm_has_its_own_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under the overwrite flag, with a final norm that holds a submodule with its own
+    ``_apply``, ``lm_head`` is still tied to the same Parameter with the same storage, and the
+    submodule's tensor ends up on the CPU."""
+    torch.manual_seed(0)
+    model = make_tiny_llama(tie_word_embeddings=True)
+    model.model.norm.extra = _OwnApplyOffset(32)
+    lm_head_weight = model.lm_head.weight
+    data_ptr = lm_head_weight.data_ptr()
+    torch.__future__.set_overwrite_module_params_on_conversion(True)
+
+    _collect_on_cuda(model, monkeypatch)
+
+    assert model.lm_head.weight is lm_head_weight
+    assert model.model.embed_tokens.weight is lm_head_weight
+    assert lm_head_weight.data_ptr() == data_ptr
+    assert model.model.norm.extra.offset.device.type == "cpu"

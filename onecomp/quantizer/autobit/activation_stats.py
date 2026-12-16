@@ -255,11 +255,14 @@ def _move_temporarily(
 ) -> Generator[None, None, None]:
     """Move CPU ``modules`` to ``device`` for the ``with`` body, then back to the CPU.
 
-    Parameters get their original tensors back, and gradients and buffers are copied
-    back as ``module.cpu()`` does, so buffers that the body replaced, updated or added
-    are kept. This also happens when moving or the body raises; the exception
-    propagates. A parameter or submodule that ``modules`` share is put back too, and no
-    registration hooks run. Parameters that the body registers are left as they are.
+    Plain ``nn.Parameter`` objects get their original tensors back, and gradients and
+    buffers are copied back as ``module.cpu()`` does, so buffers that the body replaced,
+    updated or added are kept. Other parameters, such as tensor subclasses, and tensors
+    that a module's own ``_apply`` moves come back as the copies that ``module.cpu()``
+    makes. This also happens when moving or the body raises; the exception propagates,
+    unless putting back raises too. A plain parameter that ``modules`` share, also through
+    a shared submodule, is put back too, and no registration hooks run. Parameters that the
+    body registers may stay on ``device``.
 
     Args:
         *modules (nn.Module): Modules on the CPU.
@@ -268,15 +271,21 @@ def _move_temporarily(
     Yields:
         None
     """
-    # Not module.cpu(): it makes new host copies, turning mmap-backed weights into anonymous
-    # memory. Everything is recorded before any module moves, or a parameter shared by two of
-    # them would be recorded on the device. Gradients too: under the overwrite and swap flags,
-    # a move that fails at a gradient leaves the registered parameter without it.
-    params = [
-        (owner, name, param, param.data, param.grad)
-        for owner in _list_unique_submodules(modules)
-        for name, param in owner.named_parameters(recurse=False, remove_duplicate=False)
-    ]
+    # Not module.cpu() for plain parameters: it makes new host copies, turning mmap-backed
+    # weights into anonymous memory. They are recorded before any module moves, or one shared
+    # by two modules would be recorded on the device. Gradients too: under the overwrite and
+    # swap flags, a move that fails at a gradient leaves the registered parameter without it.
+    has_special_parameter = False
+    params = []
+    for owner in _list_unique_submodules(modules):
+        for name, param in owner.named_parameters(recurse=False, remove_duplicate=False):
+            # Other parameters are left to module.cpu(): putting .data back misses the inner
+            # tensors of a tensor subclass. Checked before the move, as under the overwrite and
+            # swap flags, moving may turn a Parameter subclass into a plain Parameter.
+            if type(param) is nn.Parameter:
+                params.append((owner, name, param, param.data, param.grad))
+            else:
+                has_special_parameter = True
     moved = False
     try:
         # Inside the try: a move that fails halfway would leave the modules split between the
@@ -286,21 +295,35 @@ def _move_temporarily(
         moved = True
         yield
     finally:
-        for owner, name, param, original_data, original_grad in params:
-            # Not param.grad after a move: under the overwrite flag, to() registers a new
-            # parameter, and the body's backward fills that one.
-            grad = owner._parameters[name].grad if moved else original_grad
-            param.data = original_data
-            param.grad = None if grad is None else grad.cpu()
-            # Not setattr: it runs the global registration hooks, which may replace the
-            # parameter.
-            owner._parameters[name] = param
-        # Copies, not the original buffers: forward may replace or update one, such as a rotary
-        # cache extended for a longer input along with its recorded length. Listed again:
-        # forward may add a submodule that holds buffers.
-        for owner in _list_unique_submodules(modules):
-            for name, buffer in list(owner.named_buffers(recurse=False, remove_duplicate=False)):
-                owner._buffers[name] = buffer.cpu()
+        try:
+            # Also for a module's own _apply, which may move tensors that are not registered.
+            # Listed again: forward may add such a submodule.
+            if has_special_parameter or any(
+                type(owner)._apply is not nn.Module._apply
+                for owner in _list_unique_submodules(modules)
+            ):
+                for module in modules:
+                    module.cpu()
+        finally:
+            # After module.cpu(): it copies the plain parameters, or replaces them under the
+            # overwrite flag.
+            for owner, name, param, original_data, original_grad in params:
+                # Not param.grad after a move: under the overwrite flag, to() registers a new
+                # parameter, and the body's backward fills that one.
+                grad = owner._parameters[name].grad if moved else original_grad
+                param.data = original_data
+                param.grad = None if grad is None else grad.cpu()
+                # Not setattr: it runs the global registration hooks, which may replace the
+                # parameter.
+                owner._parameters[name] = param
+            # Copies, not the original buffers: forward may replace or update one, such as a
+            # rotary cache extended for a longer input along with its recorded length. Listed
+            # again: forward may add a submodule that holds buffers.
+            for owner in _list_unique_submodules(modules):
+                for name, buffer in list(
+                    owner.named_buffers(recurse=False, remove_duplicate=False)
+                ):
+                    owner._buffers[name] = buffer.cpu()
 
 
 def _list_unique_submodules(modules: tuple[nn.Module, ...]) -> list[nn.Module]:
