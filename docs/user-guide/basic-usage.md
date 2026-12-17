@@ -61,6 +61,7 @@ model_config = ModelConfig(
 | `path`     | Local path to a saved model         | —            |
 | `dtype`    | Data type (`"float16"`, `"float32"`)| `"float16"`  |
 | `device`   | Device (`"cpu"`, `"cuda"`, `"mps"`, `"auto"`)| `"auto"`     |
+| `diffusion` | Use [masked diffusion calibration](../algorithms/gptq.md#masked-diffusion-models) | `False` |
 
 You must provide either `model_id` or `path`.
 
@@ -201,6 +202,11 @@ runner.save_quantized_model("./output/quantized")
 
     - **PPL/ACC evaluation**: automatically falls back to the dequantized (FP16) model. No error is raised.
     - **Saving**: use `save_dequantized_model()` (FP16) or `save_quantization_results()` instead.
+
+## Masked Diffusion Models
+
+For the opt-in masked diffusion workflow, configuration example, and current
+limitations, see [GPTQ: Masked Diffusion Models](../algorithms/gptq.md#masked-diffusion-models).
 
 ## Enabling QEP
 

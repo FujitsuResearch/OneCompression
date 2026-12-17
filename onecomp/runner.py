@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 
 from .__version__ import __version__
-from .calibration import CalibrationConfig, prepare_calibration_dataset
+from .calibration import CalibrationConfig, prepare_calibration_dataset, prepare_diffusion_calibration_dataset
 from .log import setup_logger
 from .lpcd import LPCDConfig
 from .model_config import ModelConfig
@@ -91,6 +91,7 @@ class Runner:
         post_processes=None,
         report_progress=True,
         moe_quant_experts=False,
+        mask_token_id=None,
     ):
         """__init__ method
 
@@ -149,6 +150,12 @@ class Runner:
                 fused into dense tensors for ``UnquantizedFusedMoEMethod``.
                 Only enable this for architectures that have a quantized MoE
                 serving path in vLLM (currently gpt-oss).
+            mask_token_id (int or None):
+                Mask token ID for diffusion calibration. When ``None`` (default),
+                use ``tokenizer.mask_token_id``, falling back to
+                ``model.config.mask_token_id``. If neither is set, raise an error
+                during calibration preparation. Only used when
+                ``model_config.diffusion=True``.
 
         Note:
             For zero-config quantization (VRAM auto-estimation +
@@ -222,6 +229,7 @@ class Runner:
         if calibration_config is None:
             calibration_config = CalibrationConfig()
         self.calibration_config = calibration_config
+        self.mask_token_id = mask_token_id
 
         self.qep = qep
         self.post_processes = post_processes or []
@@ -249,8 +257,14 @@ class Runner:
         3. Type check for ``quantizer`` / ``quantizers`` (must be ``Quantizer`` instances)
         4. At least one of them must be specified
         5. Parameter combination consistency check (see table below)
+        6. QEP support for the selected quantizer
+        7. Calibration dataset consistency when AutoBitQuantizer is used
+        8. MPS device restrictions on quantizers and chunked calibration
+        9. Diffusion model restrictions: use a single GPTQ quantizer with at least
+           3 bits and ``calibration_config.batch_size=None``; multiple quantizers,
+           QEP, and LPCD are not supported
 
-        Valid parameter combinations:
+        Valid parameter combinations (subject to the additional restrictions above):
 
         ===========  ====  ================================
         quantizers   qep   calibration_config.batch_size
@@ -293,6 +307,15 @@ class Runner:
 
         # Parameter combination check
         batch_size = self.calibration_config.batch_size
+        # Run this before generic checks that would ask users of `quantizers`
+        # to set batch_size, which is not supported for diffusion models.
+        if self.model_config.diffusion and (self.quantizers is not None or batch_size is not None):
+            raise ValueError(
+                "Diffusion models do not support 'quantizers' or chunked calibration. "
+                "Use a single GPTQ quantizer via 'quantizer' and leave "
+                "'calibration_config.batch_size' unset (None)."
+            )
+
         if self.quantizers is not None:
             # quantizers mode: qep=False, batch_size required
             if self.qep:
@@ -365,6 +388,23 @@ class Runner:
             for configured in self.quantizers or (self.quantizer,):
                 self._check_jointq_compatibility(configured)
 
+        # The single-quantizer path is required above; validate its diffusion settings.
+        if self.model_config.diffusion:
+            if not isinstance(self.quantizer, GPTQ):
+                raise ValueError("Diffusion models require GPTQ quantization.")
+            if self.quantizer.wbits < 3:
+                raise ValueError("Diffusion models require at least 3-bit quantization.")
+
+            if self.qep:
+                raise ValueError(
+                    "QEP is not supported for diffusion models."
+                )
+            if self.lpcd_config is not None:
+                raise ValueError(
+                    "LPCD is not supported for diffusion models."
+                )
+
+
     def _check_jointq_compatibility(self, quantizer):
         """Reject LPCD for JointQ and warn about regularization in the QEP path."""
         from .quantizer.jointq import JointQ
@@ -401,6 +441,7 @@ class Runner:
                     "unset for JointQ."
                 )
                 break
+
 
     def _exclude_moe_router_if_needed(self):
         """Exclude MoE router and shared-expert-gate layers from quantization.
@@ -981,6 +1022,16 @@ class Runner:
                 - "attention_mask": tensor of shape (num_chunks, max_length)
         """
         tokenizer = self.model_config.load_tokenizer()
+
+        if self.model_config.diffusion:
+            return prepare_diffusion_calibration_dataset(
+                tokenizer=tokenizer,
+                device=device,
+                calibration_config=self.calibration_config,
+                logger=self.logger,
+                model=model,
+                mask_token_id=self.mask_token_id,
+            )
 
         return prepare_calibration_dataset(
             tokenizer=tokenizer,

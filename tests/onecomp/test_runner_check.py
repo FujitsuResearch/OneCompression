@@ -232,3 +232,131 @@ class TestRunnerCheckMPS:
             ValueError, match=r"MPS quantization does not support calibration_config\.batch_size"
         ):
             runner.check()
+
+
+class TestRunnerCheckDiffusion:
+    """Diffusion requires single GPTQ, no chunked calibration, and no QEP or LPCD."""
+
+    @pytest.fixture
+    def model_config(self):
+        return ModelConfig(
+            model_id="TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T",
+            device="cpu",
+            diffusion=True,
+        )
+
+    @pytest.mark.parametrize("wbits", [3, 4, 8])
+    def test_single_gptq_with_at_least_three_bits_passes(self, model_config, wbits):
+        runner = Runner(model_config=model_config, quantizer=GPTQ(wbits=wbits))
+
+        runner.check()
+
+    @pytest.mark.parametrize("batch_size", [None, 2])
+    @pytest.mark.parametrize("wbits", [(4,), (3, 4, 8), (4, 2)])
+    def test_quantizers_requires_single_quantizer_guidance(self, model_config, batch_size, wbits):
+        runner = Runner(
+            model_config=model_config,
+            quantizers=[GPTQ(wbits=bits) for bits in wbits],
+            calibration_config=CalibrationConfig(batch_size=batch_size),
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            runner.check()
+
+        assert str(exc_info.value) == (
+            "Diffusion models do not support 'quantizers' or chunked calibration. "
+            "Use a single GPTQ quantizer via 'quantizer' and leave "
+            "'calibration_config.batch_size' unset (None)."
+        )
+
+    @pytest.mark.parametrize("device", ["cpu", "mps"])
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    @pytest.mark.parametrize("qep", [False, True])
+    def test_chunked_calibration_raises_diffusion_guidance(
+        self, model_config, device, batch_size, qep
+    ):
+        model_config.device = device
+        runner = Runner(
+            model_config=model_config,
+            quantizer=GPTQ(wbits=4),
+            calibration_config=CalibrationConfig(batch_size=batch_size),
+            qep=qep,
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            runner.check()
+
+        assert str(exc_info.value) == (
+            "Diffusion models do not support 'quantizers' or chunked calibration. "
+            "Use a single GPTQ quantizer via 'quantizer' and leave "
+            "'calibration_config.batch_size' unset (None)."
+        )
+
+    def test_single_two_bit_gptq_raises_clear_error(self, model_config):
+        runner = Runner(model_config=model_config, quantizer=GPTQ(wbits=2))
+
+        with pytest.raises(
+            ValueError, match=r"^Diffusion models require at least 3-bit quantization\.$"
+        ):
+            runner.check()
+
+    def test_single_non_gptq_quantizer_raises(self, model_config):
+        runner = Runner(model_config=model_config, quantizer=JointQ(bits=4))
+
+        with pytest.raises(ValueError, match=r"^Diffusion models require GPTQ quantization\.$"):
+            runner.check()
+
+    def test_autobit_with_only_gptq_candidates_is_not_supported(self, model_config):
+        quantizer = AutoBitQuantizer(
+            quantizers=[GPTQ(wbits=3), GPTQ(wbits=4)],
+            target_bit=3.5,
+        )
+        runner = Runner(model_config=model_config, quantizer=quantizer)
+
+        with pytest.raises(ValueError, match=r"^Diffusion models require GPTQ quantization\.$"):
+            runner.check()
+
+    def test_qep_is_not_supported(self, model_config):
+        runner = Runner(model_config=model_config, quantizer=GPTQ(wbits=4), qep=True)
+
+        with pytest.raises(ValueError, match=r"^QEP is not supported for diffusion models\.$"):
+            runner.check()
+
+    def test_lpcd_is_not_supported(self, model_config):
+        runner = Runner(model_config=model_config, quantizer=GPTQ(wbits=4), lpcd=True)
+
+        with pytest.raises(ValueError, match=r"^LPCD is not supported for diffusion models\.$"):
+            runner.check()
+
+    @pytest.mark.parametrize("multiple_quantizers", [False, True], ids=["single", "multiple"])
+    def test_chunked_calibration_without_diffusion_still_passes(
+        self, model_config, multiple_quantizers
+    ):
+        model_config.diffusion = False
+        quantizer_kwargs = (
+            {"quantizers": [GPTQ(wbits=3), GPTQ(wbits=4)]}
+            if multiple_quantizers
+            else {"quantizer": GPTQ(wbits=4)}
+        )
+        runner = Runner(
+            model_config=model_config,
+            calibration_config=CalibrationConfig(batch_size=2),
+            **quantizer_kwargs,
+        )
+
+        runner.check()
+
+    @pytest.mark.parametrize("multiple_quantizers", [False, True], ids=["single", "multiple"])
+    def test_two_bit_gptq_without_diffusion_still_passes(self, model_config, multiple_quantizers):
+        model_config.diffusion = False
+        quantizer_kwargs = (
+            {
+                "quantizers": [GPTQ(wbits=4), GPTQ(wbits=2)],
+                "calibration_config": CalibrationConfig(batch_size=2),
+            }
+            if multiple_quantizers
+            else {"quantizer": GPTQ(wbits=2)}
+        )
+        runner = Runner(model_config=model_config, **quantizer_kwargs)
+
+        runner.check()

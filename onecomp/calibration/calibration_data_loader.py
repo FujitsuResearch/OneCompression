@@ -146,6 +146,62 @@ def prepare_calibration_dataset(
     return add_model_specific_inputs(result, model)
 
 
+def prepare_diffusion_calibration_dataset(
+    tokenizer,
+    device,
+    calibration_config: CalibrationConfig,
+    model,
+    logger=None,
+    *,
+    mask_token_id=None,
+):
+    """Prepare noisy inputs for masked discrete diffusion with a linear mask schedule.
+
+    Each clean chunk represents one noise level t sampled uniformly in [0, 1).
+    Independently replace each attended, non-special token with probability t.
+    No timestep field is added: this targets models that infer noise from the masks.
+    An explicit mask_token_id takes precedence over tokenizer.mask_token_id,
+    followed by model.config.mask_token_id. Raise an error if no ID is available
+    or the selected value is not a non-negative integer.
+    """
+    if logger is None:
+        logger = getLogger(__name__)
+
+    source = "explicit argument"
+    if mask_token_id is None:
+        mask_token_id = getattr(tokenizer, "mask_token_id", None)
+        source = "tokenizer.mask_token_id"
+    if mask_token_id is None:
+        mask_token_id = getattr(getattr(model, "config", None), "mask_token_id", None)
+        source = "model.config.mask_token_id"
+    if mask_token_id is None:
+        raise ValueError(
+            "Could not determine mask_token_id for diffusion calibration: neither "
+            "tokenizer.mask_token_id nor model.config.mask_token_id is set. "
+            "Set Runner(mask_token_id=...) or pass mask_token_id explicitly to "
+            "prepare_diffusion_calibration_dataset()."
+        )
+    if isinstance(mask_token_id, bool) or not isinstance(mask_token_id, int) or mask_token_id < 0:
+        raise ValueError(
+            f"mask_token_id must be a non-negative integer, got {mask_token_id!r} from {source}."
+        )
+    logger.info(
+        "Using mask_token_id=%d for diffusion calibration (source=%s)", mask_token_id, source
+    )
+
+    inputs = prepare_calibration_dataset(tokenizer, device, calibration_config, model, logger)
+    ids = inputs["input_ids"]
+    eligible = inputs["attention_mask"].bool()
+    special_ids = getattr(tokenizer, "all_special_ids", [])
+    if special_ids:
+        eligible = eligible & ~torch.isin(ids, ids.new_tensor(special_ids))
+
+    rng = torch.Generator(device="cpu").manual_seed(calibration_config.seed)
+    rates = torch.rand((ids.size(0), 1), generator=rng, device="cpu")
+    masked = (torch.rand(ids.shape, generator=rng, device="cpu") < rates).to(ids.device)
+    return {**inputs, "input_ids": ids.masked_fill(eligible & masked, mask_token_id)}
+
+
 _TEXT_COLUMN_CANDIDATES = ("text", "content", "sentence", "document", "body", "input")
 
 
