@@ -160,12 +160,34 @@ def prepare_diffusion_calibration_dataset(
     Each clean chunk represents one noise level t sampled uniformly in [0, 1).
     Independently replace each attended, non-special token with probability t.
     No timestep field is added: this targets models that infer noise from the masks.
-    Set mask_token_id explicitly if the tokenizer does not declare a mask token.
+    An explicit mask_token_id takes precedence over tokenizer.mask_token_id,
+    followed by model.config.mask_token_id. Raise an error if no ID is available
+    or the selected value is not a non-negative integer.
     """
+    if logger is None:
+        logger = getLogger(__name__)
+
+    source = "explicit argument"
     if mask_token_id is None:
         mask_token_id = getattr(tokenizer, "mask_token_id", None)
-    if not isinstance(mask_token_id, int) or mask_token_id < 0:
-        raise ValueError("A non-negative mask_token_id is required for masked diffusion")
+        source = "tokenizer.mask_token_id"
+    if mask_token_id is None:
+        mask_token_id = getattr(getattr(model, "config", None), "mask_token_id", None)
+        source = "model.config.mask_token_id"
+    if mask_token_id is None:
+        raise ValueError(
+            "Could not determine mask_token_id for diffusion calibration: neither "
+            "tokenizer.mask_token_id nor model.config.mask_token_id is set. "
+            "Set Runner(mask_token_id=...) or pass mask_token_id explicitly to "
+            "prepare_diffusion_calibration_dataset()."
+        )
+    if isinstance(mask_token_id, bool) or not isinstance(mask_token_id, int) or mask_token_id < 0:
+        raise ValueError(
+            f"mask_token_id must be a non-negative integer, got {mask_token_id!r} from {source}."
+        )
+    logger.info(
+        "Using mask_token_id=%d for diffusion calibration (source=%s)", mask_token_id, source
+    )
 
     inputs = prepare_calibration_dataset(tokenizer, device, calibration_config, model, logger)
     ids = inputs["input_ids"]

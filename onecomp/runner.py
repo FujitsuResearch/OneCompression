@@ -91,6 +91,7 @@ class Runner:
         post_processes=None,
         report_progress=True,
         moe_quant_experts=False,
+        mask_token_id=None,
     ):
         """__init__ method
 
@@ -149,6 +150,12 @@ class Runner:
                 fused into dense tensors for ``UnquantizedFusedMoEMethod``.
                 Only enable this for architectures that have a quantized MoE
                 serving path in vLLM (currently gpt-oss).
+            mask_token_id (int or None):
+                Mask token ID for diffusion calibration. When ``None`` (default),
+                use ``tokenizer.mask_token_id``, falling back to
+                ``model.config.mask_token_id``. If neither is set, raise an error
+                during calibration preparation. Only used when
+                ``model_config.diffusion=True``.
 
         Note:
             For zero-config quantization (VRAM auto-estimation +
@@ -222,6 +229,7 @@ class Runner:
         if calibration_config is None:
             calibration_config = CalibrationConfig()
         self.calibration_config = calibration_config
+        self.mask_token_id = mask_token_id
 
         self.qep = qep
         self.post_processes = post_processes or []
@@ -1022,6 +1030,7 @@ class Runner:
                 calibration_config=self.calibration_config,
                 logger=self.logger,
                 model=model,
+                mask_token_id=self.mask_token_id,
             )
 
         return prepare_calibration_dataset(
