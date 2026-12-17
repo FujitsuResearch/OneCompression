@@ -298,10 +298,11 @@ def _move_temporarily(
         yield
     finally:
         try:
-            # Also for a module's own _apply, which may move tensors that are not registered.
-            # Listed again: forward may add such a submodule.
+            # Also for a module's own _apply, defined on its class or set on the instance, which
+            # may move tensors that are not registered. Listed again: forward may add such a
+            # submodule.
             if has_special_parameter or any(
-                type(owner)._apply is not nn.Module._apply
+                type(owner)._apply is not nn.Module._apply or "_apply" in vars(owner)
                 for owner in _list_unique_submodules(modules)
             ):
                 for module in modules:

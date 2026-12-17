@@ -5,6 +5,7 @@ Copyright 2025-2026 Fujitsu Ltd.
 
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
+from types import MethodType
 
 import pytest
 import torch
@@ -65,20 +66,25 @@ class _JaggedScale(nn.Module):
         return hidden_states + self.scale.values()
 
 
-class _OwnApplyOffset(nn.Module):
+class _Offset(nn.Module):
     def __init__(self, size: int) -> None:
         super().__init__()
         self.offset = torch.full((size,), 0.01)
 
-    def _apply(
-        self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
-    ) -> nn.Module:
-        super()._apply(fn, recurse)
-        self.offset = fn(self.offset)
-        return self
-
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states + self.offset
+
+
+def _apply_also_to_offset(
+    module: _Offset, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
+) -> nn.Module:
+    nn.Module._apply(module, fn, recurse)
+    module.offset = fn(module.offset)
+    return module
+
+
+class _OwnApplyOffset(_Offset):
+    _apply = _apply_also_to_offset
 
 
 class _OffsetAddedInForward(nn.Module):
@@ -375,17 +381,24 @@ def test_collect_activation_stats_keeps_the_original_cpu_parameters_and_no_head_
 
 
 @requires_cuda
-@pytest.mark.parametrize("kind", ["jagged_parameter", "own_apply_tensor"])
+@pytest.mark.parametrize("kind", ["jagged_parameter", "own_apply_tensor", "instance_apply_tensor"])
 def test_collect_activation_stats_moves_back_state_beyond_plain_parameters(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    """After collecting on CUDA for a tiny Llama whose first block adds the values of a jagged
-    Parameter, or a tensor that its own ``_apply`` moves, to its input, that state is on the
-    CPU, a CPU forward runs, and the block's plain Parameters keep their objects and storage."""
+    """After collecting on CUDA for a tiny Llama whose first block adds to its input the values
+    of a jagged Parameter, or a tensor that its own ``_apply`` moves, defined on its class or
+    set on the instance, that state is on the CPU, a CPU forward runs, and the block's plain
+    Parameters keep their objects and storage."""
     torch.manual_seed(0)
     model = make_tiny_llama()
     block = model.model.layers[0]
-    block.extra = _JaggedScale() if kind == "jagged_parameter" else _OwnApplyOffset(32)
+    if kind == "jagged_parameter":
+        block.extra = _JaggedScale()
+    elif kind == "own_apply_tensor":
+        block.extra = _OwnApplyOffset(32)
+    else:
+        block.extra = _Offset(32)
+        block.extra._apply = MethodType(_apply_also_to_offset, block.extra)
     block.register_forward_pre_hook(_add_extra_to_block_input, with_kwargs=True)
     plain_params = {
         name: (param, param.data_ptr())
