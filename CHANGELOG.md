@@ -1,5 +1,17 @@
 # Change log
 
+## [Unreleased]
+
+### Quantization and Calibration
+
+- Added opt-in masked diffusion calibration and GPTQ configuration validation via
+  `ModelConfig(diffusion=True)` for models that infer noise from masked tokens
+  without explicit timestep inputs. This mode supports a single GPTQ quantizer
+  with at least 3 bits; chunked calibration, multiple quantizers, AutoBitQuantizer,
+  QEP, and LPCD are not supported. The `diffusion` flag defaults to `False`,
+  preserving the existing non-diffusion behavior. See the
+  [masked diffusion guide](docs/algorithms/gptq.md#masked-diffusion-models).
+
 ## [v1.5.0] 2026-12-10
 
 ### Quantization and Loading
