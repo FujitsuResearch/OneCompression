@@ -31,15 +31,8 @@ runner = Runner(
 # tion.  For higher quality,
 # prefer the CalibrationConfig() defaults
 # (max_length=2048, num_calibration_samples=512).
-# For qep=False runs with large calibration data, also pass ``batch_size``
-# as a CalibrationConfig argument, e.g.
-#   CalibrationConfig(
-#       max_length=2048,
-#       num_calibration_samples=512,
-#       batch_size=128,
-#   )
-# so that Runner.quantize_with_calibration_chunked runs instead of a
-# single all-at-once forward pass.
+# Chunked calibration is not supported with diffusion=True, so leave
+# CalibrationConfig.batch_size unset (None).
 
 
 # Run quantization
