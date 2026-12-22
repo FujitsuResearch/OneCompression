@@ -1,6 +1,7 @@
 """Copyright 2025-2026 Fujitsu Ltd."""
 
 import os
+from types import SimpleNamespace
 from typing import Any, List, Optional
 
 import torch
@@ -31,6 +32,7 @@ def _parse_bool_env(name: str, default: bool = False) -> bool:
 
 
 _USE_NAIVE = _parse_bool_env("ONECOMP_DBF_NAIVE_LINEAR", default=False)
+_USE_ONECOMPBLAS = _parse_bool_env("ONECOMP_DBF_ONECOMPBLAS", default=False)
 
 # GemLite failure (e.g. the triton autotune disk-cache bug under vLLM) is a
 # deterministic environment incompatibility: if one layer fails, every other
@@ -231,10 +233,47 @@ class DBFLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(layer, "_dbf_initialized", False):
+            if hasattr(layer, "_dbf_onecompblas_parts") and any(
+                hasattr(layer, name) for name in ("bp1", "bp3", "scaling0", "scaling2", "scaling4")
+            ):
+                raise RuntimeError("onecompBLAS DBF does not support weight reloading")
             return
-        layer._dbf_initialized = True
         layer._dbf_use_gemlite = False
 
+        if _USE_ONECOMPBLAS:
+            from onecomp.cpu.onecompblas import OneCompBLASDBFLinear, load_library
+
+            path = os.environ.get("ONECOMPBLAS_TORCH_LIBRARY")
+            if not path:
+                raise ValueError(
+                    "ONECOMPBLAS_TORCH_LIBRARY must name the PyTorch operator library"
+                )
+            load_library(path)
+            meta = layer._dbf_meta
+            parts = []
+            for idx in range(meta["part_count"]):
+                mid = meta["mid_sizes"][idx]
+                out_size = meta["out_sizes"][idx]
+                part = SimpleNamespace(
+                    in_features=meta["in_features"],
+                    out_features=out_size,
+                    _bp1_shape=(mid, meta["in_features"]),
+                    _bp3_shape=(out_size, mid),
+                    bp1=layer.bp1.narrow(0, meta["bp1_offsets"][idx], meta["bp1_sizes"][idx]),
+                    bp3=layer.bp3.narrow(0, meta["bp3_offsets"][idx], meta["bp3_sizes"][idx]),
+                    scaling0=layer.scaling0[idx] if layer.scaling0.ndim == 2 else layer.scaling0,
+                    scaling2=layer.scaling2.narrow(0, meta["scaling2_offsets"][idx], mid),
+                    scaling4=layer.scaling4.narrow(0, meta["scaling4_offsets"][idx], out_size),
+                    bias=None,
+                )
+                parts.append(OneCompBLASDBFLinear(part))
+            layer._dbf_onecompblas_parts = torch.nn.ModuleList(parts)
+            for name in ("bp1", "bp3", "scaling0", "scaling2", "scaling4"):
+                delattr(layer, name)
+            layer._dbf_initialized = True
+            return
+
+        layer._dbf_initialized = True
         if _USE_NAIVE:
             return
 
@@ -389,6 +428,12 @@ class DBFLinearMethod(LinearMethodBase):
         meta = getattr(layer, "_dbf_meta", None)
         if meta is None:
             raise RuntimeError("DBF meta not initialized on layer.")
+
+        if _USE_ONECOMPBLAS:
+            logger.info_once("Executing DBF with the onecompBLAS CPU operator")
+            outputs = [part(x) for part in layer._dbf_onecompblas_parts]
+            out = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=-1)
+            return out + bias if bias is not None else out
 
         use_gemlite = (
             not _GEMLITE_RUNTIME_DISABLED

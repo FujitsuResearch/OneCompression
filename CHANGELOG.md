@@ -2,6 +2,13 @@
 
 ## [v1.6.0] 2026-mm-dd
 
+### vLLM Inference
+
+- Added an opt-in experimental ARM CPU inference path for DBF and standard GPTQ4
+  through onecompBLAS. Existing inference paths remain unchanged; using this path
+  requires separately building the onecompBLAS PyTorch extension. See the
+  [vLLM inference guide](docs/user-guide/vllm-inference.md#onecompblas-on-arm-cpu).
+
 ## [v1.5.1] 2026-mm-dd
 
 ## [v1.5.0] 2026-12-10
