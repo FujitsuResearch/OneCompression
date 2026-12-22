@@ -5,6 +5,7 @@ Each quantizer writes a `quant_method` field into the saved `config.json`; vLLM 
 and dispatches to the matching plugin automatically — no extra configuration is needed.
 Some methods are served by vLLM's **built-in** GPTQ plugin, while others use the
 **OneComp** plugins that are registered via Python entry points when `onecomp` is installed.
+The experimental onecompBLAS CPU path below requires explicit selection.
 
 ## Supported Quantization Methods
 
@@ -55,7 +56,8 @@ vLLM is available as an optional dependency:
     OneComp's GPTQ serving relies on the Exllama GPTQ kernel for low bit-widths — 2-/3-bit, and 4-/8-bit when the model is asymmetric or uses activation reordering (`desc_act`). vLLM 0.22.0 removed the legacy Exllama GPTQ kernel, so these configurations fail at runtime. `pyproject.toml` therefore pins `vllm>=0.10,<0.22`; use a vLLM version below 0.22.
 
 !!! note
-    vLLM requires CUDA and a compatible GPU. See the [vLLM documentation](https://docs.vllm.ai/) for detailed installation instructions and system requirements.
+    The installation above is for CUDA. For the opt-in ARM CPU path, see
+    [onecompBLAS on ARM CPU](#onecompblas-on-arm-cpu) below.
 
 !!! tip "macOS users"
     vLLM is not available on macOS. Quantize on Mac with `device="mps"`, then run
@@ -64,6 +66,50 @@ vLLM is available as an optional dependency:
 
 !!! warning
     **uv users:** Do not install vLLM with `uv pip install vllm`. Packages installed via `uv pip` are not tracked by the lockfile and will be removed by subsequent `uv sync` or `uv run` commands. Always use `--extra vllm` instead.
+
+## onecompBLAS on ARM CPU
+
+The experimental CPU path reads the saved OneComp checkpoint directly; it
+does not convert the model to GGUF. It has been exercised with the vLLM 0.21
+ARM CPU wheel and PyTorch from that wheel. Install those in a separate
+environment, install OneComp and its dependencies there, and build the
+onecompBLAS PyTorch operator against that same PyTorch installation as shown in
+the [onecompBLAS README](https://github.com/FujitsuResearch/OneCompression/blob/main/onecompBLAS/README.md#pytorch).
+
+For DBF, select the CPU operator explicitly:
+
+```bash
+export ONECOMPBLAS_TORCH_LIBRARY=/absolute/path/to/onecompblas_torch.so
+export ONECOMP_DBF_ONECOMPBLAS=1
+```
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(model="/path/to/dbf-checkpoint", quantization="dbf",
+          dtype="bfloat16", tensor_parallel_size=1, enforce_eager=True)
+print(llm.generate(["Hello"], SamplingParams(temperature=0, max_tokens=8))[0].outputs[0].text)
+```
+
+For a standard GPTQ checkpoint, set the same `ONECOMPBLAS_TORCH_LIBRARY` and
+select `quantization="onecomp_gptq"` instead. This path supports packed GPTQ4
+with positive group size, standard contiguous groups, no activation
+reordering, no rotation preprocessing, no fused MoE, and `tensor_parallel_size=1`. DBF inputs must be
+multiples of eight; intermediate dimensions are padded internally. Unsupported
+configurations raise an error. The operator requires a compatible SVE2/BF16
+CPU for BF16 and must be built for the target CPU.
+
+After loading, these onecompBLAS paths discard the original checkpoint weights
+and retain the execution weights. In-process weight reloading is not supported;
+restart vLLM to load different weights or after attempting a reload. The
+converted module's state dict uses the execution format, not the original
+checkpoint format.
+
+For full-core experiments, allocate the physical cores exclusively and set
+`OMP_NUM_THREADS` accordingly. vLLM normally reserves CPU cores for its
+control processes; setting `VLLM_CPU_NUM_OF_RESERVED_CPU=0` includes those
+cores in its worker binding but vLLM warns that this is below its recommended
+minimum. Numerical differences in BF16 can change generated tokens.
 
 ## AutoBit + vLLM
 

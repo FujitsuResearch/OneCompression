@@ -24,23 +24,31 @@ Author: Yuma Ichikawa
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
 
-try:
+if TYPE_CHECKING:
     from gguf.constants import GGMLQuantizationType
-except ImportError as exc:  # pragma: no cover - dependency guard
-    raise ImportError(
-        "The 'gguf' package is required for GGUF export. "
-        "Install it with: pip install 'onecomp[gguf]' (or [llamacpp])."
-    ) from exc
 
 QK = 32  # GGUF legacy block size (elements per block)
 
 
 class UnsupportedGPTQLayout(ValueError):
     """Raised when a GPTQ layer cannot be losslessly mapped to a GGUF block type."""
+
+
+def _ggml_quantization_type() -> type[GGMLQuantizationType]:
+    try:
+        from gguf.constants import GGMLQuantizationType
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("gguf", "gguf.constants"):
+            raise
+        raise ImportError(
+            "The 'gguf' package is required for GGUF export. "
+            "Install it with: pip install 'onecomp[gguf]' (or [llamacpp])."
+        ) from exc
+    return GGMLQuantizationType
 
 
 def select_gguf_type(wbits: int, sym: bool) -> GGMLQuantizationType:
@@ -56,6 +64,7 @@ def select_gguf_type(wbits: int, sym: bool) -> GGMLQuantizationType:
     Raises:
         UnsupportedGPTQLayout: If no lossless mapping exists.
     """
+    GGMLQuantizationType = _ggml_quantization_type()
     if wbits == 4:
         return GGMLQuantizationType.Q4_0 if sym else GGMLQuantizationType.Q4_1
     if wbits == 8 and sym:
@@ -174,6 +183,7 @@ def pack_gptq_linear(
         (packed_uint8_byteshape, gguf_type).
     """
     qtype = select_gguf_type(wbits, sym)
+    GGMLQuantizationType = _ggml_quantization_type()
     out_features, in_features = q_int.shape
     q_int = np.ascontiguousarray(q_int)
     scales = np.asarray(scales)
