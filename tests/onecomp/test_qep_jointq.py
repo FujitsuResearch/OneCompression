@@ -15,6 +15,7 @@ from onecomp.qep._quantize_with_qep_arch import (
 from onecomp.quantizer.autobit import AutoBitQuantizer
 from onecomp.quantizer.gptq import GPTQ
 from onecomp.quantizer.jointq import JointQ
+from tests.onecomp.fixtures.block_weight_recorder import record_linear_weights_in_block_forwards
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -287,7 +288,12 @@ class _DenseModel(torch.nn.Module):
 
 @pytest.mark.parametrize("general", [False, True])
 @pytest.mark.parametrize("candidates", ["jointq", "mixed", "all_jointq"])
-def test_runner_jointq_qep_updates_all_dense_layers(monkeypatch, general, candidates):
+def test_runner_jointq_qep_updates_all_dense_layers(
+    monkeypatch: pytest.MonkeyPatch, general: bool, candidates: str
+) -> None:
+    """Every Linear ends up with its dequantized weight: in the model after generic QEP, and
+    in the last forward of its block with architecture-aware QEP, which releases the block.
+    """
     torch.manual_seed(0)
     model = _DenseModel().half()
     original_weights = {
@@ -295,6 +301,7 @@ def test_runner_jointq_qep_updates_all_dense_layers(monkeypatch, general, candid
         for name, module in model.named_modules()
         if isinstance(module, torch.nn.Linear)
     }
+    weights_in_forward = record_linear_weights_in_block_forwards(model, model.model.layers)
     jointq = JointQ(
         bits=4,
         group_size=4,
@@ -357,12 +364,13 @@ def test_runner_jointq_qep_updates_all_dense_layers(monkeypatch, general, candid
     for name, module in model.named_modules():
         if name not in original_weights:
             continue
+        applied_weight = module.weight if general else weights_in_forward[name]
         result = quantizer.results[name]
-        expected = result.compute_dequantized_weight().to(module.weight)
+        expected = result.compute_dequantized_weight().to(applied_weight)
         assert torch.isfinite(expected).all()
-        assert module.weight.dtype == original_weights[name].dtype
-        assert not torch.equal(module.weight, original_weights[name])
-        torch.testing.assert_close(module.weight, expected, rtol=0, atol=0)
+        assert applied_weight.dtype == original_weights[name].dtype
+        assert not torch.equal(applied_weight, original_weights[name])
+        torch.testing.assert_close(applied_weight, expected, rtol=0, atol=0)
         assert result.weight_squared_error is not None
         assert (result.output_squared_error is not None) == general
         child = next(child for child in children if name in child.results)

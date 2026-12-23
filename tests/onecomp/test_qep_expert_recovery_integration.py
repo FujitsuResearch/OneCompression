@@ -28,6 +28,7 @@ from onecomp.qep._quantize_with_qep_arch import (
 from onecomp.quantizer.autobit import AutoBitQuantizer
 from onecomp.quantizer.gptq import GPTQ
 from onecomp.quantizer.jointq import JointQ
+from tests.onecomp.fixtures.block_weight_recorder import record_linear_weights_in_block_forwards
 
 # in_features of every expert Linear must be divisible by the 4-bit pack factor
 # (32 // 4 == 8): gate/up consume HIDDEN, down consumes INTERMEDIATE.
@@ -142,7 +143,12 @@ def _names_for_expert(model, idx):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_jointq_quantizes_observed_experts_and_skips_unobserved(monkeypatch, caplog, mixed):
+def test_jointq_quantizes_observed_experts_and_skips_unobserved(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mixed: bool
+) -> None:
+    """Observed experts have dequantized weights and unobserved experts retain their original
+    weights at the block's last forward pass.
+    """
     torch.manual_seed(0)
     model = _ToyModel()
     quantizer = JointQ(
@@ -169,6 +175,7 @@ def test_jointq_quantizes_observed_experts_and_skips_unobserved(monkeypatch, cap
         for name, module in model.named_modules()
         if name in _names_for_expert(model, 2)
     }
+    applied_weights = record_linear_weights_in_block_forwards(model, model.model.layers)
     monkeypatch.setattr(
         "onecomp.qep._quantize_with_qep_arch.prepare_calibration_dataset",
         _fake_prepare_calibration_dataset,
@@ -182,13 +189,12 @@ def test_jointq_quantizes_observed_experts_and_skips_unobserved(monkeypatch, cap
     )
 
     assert set(quantizer.results) == set(_names_for_expert(model, 0) + _names_for_expert(model, 1))
-    for name, module in model.named_modules():
-        if name in unobserved_weights:
-            torch.testing.assert_close(module.weight, unobserved_weights[name], rtol=0, atol=0)
-        elif name in quantizer.results:
-            expected = quantizer.results[name].compute_dequantized_weight().to(module.weight)
-            assert torch.isfinite(expected).all()
-            torch.testing.assert_close(module.weight, expected, rtol=0, atol=0)
+    for name, original_weight in unobserved_weights.items():
+        torch.testing.assert_close(applied_weights[name], original_weight, rtol=0, atol=0)
+    for name, result in quantizer.results.items():
+        expected = result.compute_dequantized_weight().to(applied_weights[name])
+        assert torch.isfinite(expected).all()
+        torch.testing.assert_close(applied_weights[name], expected, rtol=0, atol=0)
     assert not any(
         "Failed to compute dequantized weight" in record.message for record in caplog.records
     )
