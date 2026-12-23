@@ -75,8 +75,8 @@
   before the next block runs, copy processed blocks back when blocks share a submodule,
   also one that registers its buffer only in its first forward pass, and copy back only
   the block that holds a quantized buffer or a named parameter. The MoE RTN-fallback test
-  now checks the applied weight in the block's last forward pass before the block is
-  released.
+  and the JointQ tests for architecture-aware QEP now check the applied weights in the
+  block's last forward pass before the block is released.
 - Added tests that check AutoBit's activation statistics keep the original CPU
   parameters and leave no gradients, with tied and untied `lm_head`, and copy back a
   jagged parameter and tensors that a module's own `_apply` moves, also of a module
