@@ -75,6 +75,63 @@ runner = Runner(
 runner.run()
 ```
 
+### Masked Diffusion Models
+
+Set `ModelConfig(diffusion=True)` to use masked calibration inputs with GPTQ.
+This mode targets masked diffusion language models that infer the noise state
+from masked tokens and **do not require an explicit timestep input**. No timestep
+field is added to the model inputs. The flag defaults to `False`, so existing
+non-diffusion workflows are unchanged.
+
+```python
+from onecomp import CalibrationConfig, GPTQ, ModelConfig, Runner
+
+model_config = ModelConfig(
+    model_id="inclusionAI/LLaDA2.1-mini",
+    device="cuda:0",
+    dtype="bfloat16",
+    diffusion=True,
+)
+
+calib_config = CalibrationConfig(
+    max_length=512,
+    num_calibration_samples=64,
+    # Leave batch_size unset: its default is None (no chunked calibration).
+)
+
+runner = Runner(
+    model_config=model_config,
+    quantizer=GPTQ(wbits=4),
+    calibration_config=calib_config,
+    qep=False,
+    lpcd=False,
+)
+runner.run()
+```
+
+Current support is limited to:
+
+- A **single GPTQ quantizer with a bit width of at least 3**, passed through
+  `quantizer=`, not `quantizers=`.
+- Non-chunked calibration: leave `CalibrationConfig.batch_size` unset (`None`).
+- `qep=False` and `lpcd=False`.
+
+Chunked calibration, multiple quantizers, `AutoBitQuantizer`, QEP, and LPCD are
+outside the current scope and are rejected by `Runner.check()`. Use the explicit
+`Runner` configuration above rather than `Runner.auto_run()`, which selects
+AutoBit and QEP by default. GPTQ's usual
+[bitpacking restrictions](#quantize-time-bitpacking) still apply.
+
+The mask token ID is resolved from `tokenizer.mask_token_id`, then
+`model.config.mask_token_id`. To override it, pass `mask_token_id` to `Runner`.
+If neither source provides an ID and no override is given, calibration preparation
+raises an error with instructions for setting it explicitly.
+
+!!! note "Scope of support"
+    This provides masked calibration and configuration validation, not a guarantee
+    of compatibility or quantization quality for every diffusion model. Support in
+    an external serving backend such as vLLM must be checked separately.
+
 ## Quantize-time Bitpacking
 
 When `bitpack_on_quantize=True` (the default), GPTQ stores `qweight` and
