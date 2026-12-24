@@ -351,6 +351,7 @@ See [`notebook/README.md`](./notebook/README.md) for local setup, or the
 | | [example_openhands_condenser.py](./example/compaction/example_openhands_condenser.py) | OpenHands SDK agent with the ARC condenser and its recall tools |
 | Reasoning Compression | [example_reasoning_compression.py](./example/example_reasoning_compression.py) | Compare none / fixed / prompt_budget / ThinkBrake / DEER / stability reasoning policies with the Transformers reference backend |
 | | [example_reasoning_vllm_inference.py](./example/vllm_inference/example_reasoning_vllm_inference.py) | Per-request reasoning compression policies in a vLLM batch |
+| Diffusion LLM | [example_diffuser.py](./example/example_diffuser.py) | 4-bit GPTQ quantization and text generation with masked diffusion calibration (`ModelConfig(diffusion=True)`); see [requirements and limitations](./docs/algorithms/gptq.md#masked-diffusion-models) |
 
 ## 🔌 vLLM Inference
 

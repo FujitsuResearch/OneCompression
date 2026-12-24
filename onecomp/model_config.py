@@ -31,6 +31,7 @@ class ModelConfig:
         path: str = None,
         dtype: str = "float16",
         device: str = "auto",
+        diffusion: bool = False,
     ):
         """
         Args:
@@ -62,6 +63,7 @@ class ModelConfig:
         self.path = path
         self.dtype = dtype
         self.device = device
+        self.diffusion = diffusion
 
         # If additional settings are needed, modify has_additional_data and load_model methods
 

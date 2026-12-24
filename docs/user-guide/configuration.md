@@ -22,6 +22,12 @@ model_config = ModelConfig(
 | `path`     | `str` | Local path to model directory           | `None`       |
 | `dtype`    | `str` | Model precision (`"float16"`, `"float32"`)| `"float16"` |
 | `device`   | `str` | Device placement (`"cpu"`, `"cuda"`, `"mps"`, `"auto"`)| `"auto"` |
+| `diffusion` | `bool` | Enable masked diffusion calibration with single GPTQ | `False` |
+
+`diffusion=False` preserves the existing non-diffusion behavior. Set it to `True`
+only for masked diffusion models that do not require explicit timestep inputs.
+See [Masked Diffusion Models](../algorithms/gptq.md#masked-diffusion-models) for a 4-bit
+GPTQ example and the current restrictions.
 
 !!! note
     Provide exactly one of `model_id` or `path`. A `ValueError` is raised if neither is specified.
@@ -64,6 +70,7 @@ runner = Runner(
 | `qep_config`                | `QEPConfig`         | QEP configuration                                | `None`           |
 | `lpcd`                      | `bool`              | Enable LPCD                                      | `False`          |
 | `lpcd_config`               | `LPCDConfig`        | LPCD configuration                               | `None`           |
+| `mask_token_id`             | `int` or `None`     | Override the diffusion calibration mask ID; otherwise use tokenizer, then model config | `None` |
 
 !!! note
     When `calibration_config` is `None`, a `CalibrationConfig()` with default values is created automatically.
@@ -131,6 +138,9 @@ default keeps the original source order and preserves the previous behavior.
 | None         | True   | None                            |
 | None         | False  | Specified                       |
 | None         | False  | None                            |
+
+Additional restrictions apply when `model_config.diffusion=True`; see
+[GPTQ: Masked Diffusion Models](../algorithms/gptq.md#masked-diffusion-models).
 
 ## QEPConfig
 
