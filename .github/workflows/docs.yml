@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "docs/**"
+      - "CONTRIBUTING.md"
       - "mkdocs.yml"
       - "onecomp/**"
       - ".github/workflows/docs.yml"
