@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "onecomp"
 dynamic = ["version"]
 description = "Python package for LLM compression"
 readme = "README.md"
-license = {file = "LICENSE"}
+license-files = ["LICENSE.md", "THIRD_PARTY_NOTICES.md", "LICENSES/*.txt"]
 authors = [
     {name = "Keiji Kimura"},
 ]
