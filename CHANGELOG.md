@@ -1,5 +1,28 @@
 # Change log
 
+## [Unreleased]
+
+### Quantization and Calibration
+
+- Added opt-in masked diffusion calibration and GPTQ configuration validation via
+  `ModelConfig(diffusion=True)` for models that infer noise from masked tokens
+  without explicit timestep inputs. This mode supports a single GPTQ quantizer
+  with at least 3 bits; chunked calibration, multiple quantizers, AutoBitQuantizer,
+  QEP, and LPCD are not supported. The `diffusion` flag defaults to `False`,
+  preserving the existing non-diffusion behavior. See the
+  [masked diffusion guide](docs/algorithms/gptq.md#masked-diffusion-models).
+
+## [v1.6.0] 2026-mm-dd
+
+### vLLM Inference
+
+- Added an opt-in experimental ARM CPU inference path for DBF and standard GPTQ4
+  through onecompBLAS. Existing inference paths remain unchanged; using this path
+  requires separately building the onecompBLAS PyTorch extension. See the
+  [vLLM inference guide](docs/user-guide/vllm-inference.md#onecompblas-on-arm-cpu).
+
+## [v1.5.1] 2026-mm-dd
+
 ## [v1.5.0] 2026-12-10
 
 ### Quantization and Loading

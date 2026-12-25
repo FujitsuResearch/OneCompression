@@ -217,7 +217,9 @@ url={https://openreview.net/forum?id=a3l3K9khbL}
 
 ## License
 
-Fujitsu One Compression is released under the [MIT License](https://github.com/FujitsuResearch/OneCompression/blob/main/LICENSE).
+OneComp's own code is released under the [MIT License](https://github.com/FujitsuResearch/OneCompression/blob/main/LICENSE.md).
+See the [third-party notices](https://github.com/FujitsuResearch/OneCompression/blob/main/THIRD_PARTY_NOTICES.md)
+for incorporated code and data.
 
 The dependencies installed with OneComp are separate open-source software (OSS)
 projects and are distributed under their respective licenses. Their licenses

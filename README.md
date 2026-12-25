@@ -351,6 +351,7 @@ See [`notebook/README.md`](./notebook/README.md) for local setup, or the
 | | [example_openhands_condenser.py](./example/compaction/example_openhands_condenser.py) | OpenHands SDK agent with the ARC condenser and its recall tools |
 | Reasoning Compression | [example_reasoning_compression.py](./example/example_reasoning_compression.py) | Compare none / fixed / prompt_budget / ThinkBrake / DEER / stability reasoning policies with the Transformers reference backend |
 | | [example_reasoning_vllm_inference.py](./example/vllm_inference/example_reasoning_vllm_inference.py) | Per-request reasoning compression policies in a vLLM batch |
+| Diffusion LLM | [example_diffuser.py](./example/example_diffuser.py) | 4-bit GPTQ quantization and text generation with masked diffusion calibration (`ModelConfig(diffusion=True)`); see [requirements and limitations](./docs/algorithms/gptq.md#masked-diffusion-models) |
 
 ## 🔌 vLLM Inference
 
@@ -384,6 +385,25 @@ See the [GPT-OSS guide](docs/user-guide/gptoss.md) for HF save/load, patch detai
 
 
 
+## Contributing
+
+See the [contribution guide](CONTRIBUTING.md) for development setup and pull
+requests, the [governance document](GOVERNANCE.md) for technical decisions, and
+the [maintainer list](MAINTAINERS.md) for project ownership. The
+[Code of Conduct](CODE_OF_CONDUCT.md) applies to project participation.
+
+## Release Policy
+
+OneComp publishes releases when reviewed changes are ready. Patch releases can
+ship between feature releases to deliver bug fixes or security updates.
+
+Core Maintainers approve a release after the relevant tests pass, the source
+distribution and wheel build successfully, and the changes and compatibility
+notes are recorded in the [changelog](CHANGELOG.md). They publish a versioned
+`vX.Y.Z` [GitHub release](https://github.com/FujitsuResearch/OneCompression/releases)
+with the release notes. The [publish workflow](.github/workflows/publish.yml)
+builds and uploads the package to [PyPI](https://pypi.org/project/onecomp/).
+
 ## 📬 Contact Us
 
 - For technical questions and feature requests, please use GitHub [Issues](https://github.com/FujitsuResearch/OneCompression/issues).
@@ -400,7 +420,9 @@ dashboard.
 
 ## 📄 License
 
-OneComp is licensed under the [MIT License](./LICENSE).
+OneComp's own code is licensed under the [MIT License](LICENSE.md). See the
+[third-party notices](THIRD_PARTY_NOTICES.md) for the origin and license terms
+of code and data incorporated in this repository.
 
 The dependencies installed with OneComp are separate open-source software (OSS)
 projects and are distributed under their respective licenses. Their licenses

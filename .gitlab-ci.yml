@@ -190,6 +190,58 @@ lint:readme-examples:
         "${CI_CLUSTER_USER}@${CI_BASTION_HOST}" \
         "ssh -o BatchMode=yes ${CI_CLUSTER_USER}@${CI_CLUSTER_HOST} bash -s"
 
+.onecompblas-arm:
+  stage: test
+  tags: [cluster]
+  needs: []
+  timeout: 1h
+  script:
+    - |
+      set -eo pipefail
+      remote=$(printf 'bash -c %q bash %q %q %q' '
+        set -eu
+        cd "$3"
+        job=$(mktemp -d ".onecompblas-$1-XXXXXXXX")
+        trap '\''rm -rf -- "$job"'\'' EXIT
+        tar -xf - -C "$job"
+        (cd "$job" && srun --partition=spark_1D --nodes=1 --ntasks=1 --cpus-per-task=4 --mem=16G --time=00:30:00 bash onecompBLAS/ci/test-arm.sh "$2")
+      ' "$CI_JOB_ID" "$BLAS_MODE" "${ONECOMP_REPO:?}")
+      git archive "$CI_COMMIT_SHA" onecompBLAS onecomp vllm_plugins tests pyproject.toml |
+        ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${CI_CLUSTER_USER}@${CI_BASTION_HOST}" \
+          "ssh -o BatchMode=yes ${CI_CLUSTER_USER}@${CI_CLUSTER_HOST} $(printf %q "$remote")"
+
+test:onecompblas-native:
+  extends: .onecompblas-arm
+  variables:
+    BLAS_MODE: native
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths: &onecompblas_native_paths
+          - onecompBLAS/CMakeLists.txt
+          - onecompBLAS/**/*.{cpp,cc,cxx,h,hpp,cmake}
+          - onecompBLAS/tests/**/*
+          - onecompBLAS/ci/**/*
+          - .gitlab-ci.yml
+
+test:onecompblas-integration:
+  extends: .onecompblas-arm
+  variables:
+    BLAS_MODE: integration
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *onecompblas_native_paths
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - onecomp/cpu/**/*
+        - onecomp/quantizer/{dbf,gptq}/**/*
+        - vllm_plugins/{dbf,gptq}/**/*
+        - tests/onecomp/cpu/test_onecompblas.py
+        - tests/vllm_plugins/conftest.py
+        - tests/vllm_plugins/test_onecompblas_cpu.py
+        - pyproject.toml
+        - uv.lock
+
 # Lightweight connectivity check only; does not run cluster_test.sh.
 test:cluster-smoke:
   extends: .cluster_job

@@ -1,0 +1,20 @@
+name: Lint
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    name: "lint:format"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Check import order
+        run: uvx isort@8.0.1 --check-only onecomp/ vllm_plugins/
+
+      - name: Check formatting
+        run: uvx black@26.5.1 --check onecomp/ vllm_plugins/
