@@ -19,7 +19,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "QEPConfig": (".qep", "QEPConfig"),
     "LPCDConfig": (".lpcd", "LPCDConfig"),
     "RotatedModelConfig": (".rotated_model_config", "RotatedModelConfig"),
-    "Runner":(".runner", "Runner"),
+    "Runner": (".runner", "Runner"),
     "CompactionConfig": (".compaction", "CompactionConfig"),
     "CompactionRunner": (".compaction", "CompactionRunner"),
     "setup_logger": (".log", "setup_logger"),
