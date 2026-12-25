@@ -396,6 +396,7 @@ def serve(
     port: int = 8080,
     n_ctx: int = 4096,
     n_threads: Optional[int] = None,
+    n_gpu_layers: int = 0,
     mode: str = "auto",
     original_model: Optional[str] = None,
     chat_format: Optional[str] = None,
@@ -410,7 +411,13 @@ def serve(
 
     gguf_path = resolve_to_gguf(model_path, mode=mode, original_model=original_model)
     logger.info("Loading GGUF %s", gguf_path)
-    model = LlamaCppModel(gguf_path, n_ctx=n_ctx, n_threads=n_threads, verbose=verbose)
+    model = LlamaCppModel(
+        gguf_path,
+        n_ctx=n_ctx,
+        n_threads=n_threads,
+        n_gpu_layers=n_gpu_layers,
+        verbose=verbose,
+    )
     effective_fmt = _ensure_chat_format(model, chat_format)
     if effective_fmt:
         logger.info("chat completions use chat_format=%r", effective_fmt)

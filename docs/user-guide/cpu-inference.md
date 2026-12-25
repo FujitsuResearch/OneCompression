@@ -309,6 +309,10 @@ onecomp-gguf export  --quantized-dir ./model --out ./model.gguf \
 # Inference (add --stream to stream tokens)
 onecomp-gguf run     --gguf ./model.gguf --prompt "Fujitsu is"
 
+# Offload all layers to the GPU (needs a GPU-enabled llama-cpp-python build;
+# --n-gpu-layers is also accepted by ppl / bench / serve, default 0 = CPU only)
+onecomp-gguf run     --gguf ./model.gguf --prompt "Fujitsu is" --n-gpu-layers -1
+
 # Inspect / perplexity / benchmark
 onecomp-gguf inspect --gguf ./model.gguf
 onecomp-gguf ppl     --gguf ./model.gguf --text-file ./wiki.txt

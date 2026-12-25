@@ -124,6 +124,7 @@ def perplexity(
     n_ctx: int = 512,
     stride: Optional[int] = None,
     n_threads: Optional[int] = None,
+    n_gpu_layers: int = 0,
 ) -> PerplexityResult:
     """Convenience wrapper: load ``gguf_path`` and score ``text``.
 
@@ -133,9 +134,16 @@ def perplexity(
         n_ctx: context window for both the model and the perplexity stride.
         stride: window advance (defaults to ``n_ctx``).
         n_threads: CPU threads (defaults to all cores).
+        n_gpu_layers: layers to offload to the GPU (``-1`` = all, ``0`` = CPU only).
     """
     from onecomp.cpu.inference import LlamaCppModel
 
-    model = LlamaCppModel(gguf_path, n_ctx=n_ctx, n_threads=n_threads, logits_all=True)
+    model = LlamaCppModel(
+        gguf_path,
+        n_ctx=n_ctx,
+        n_threads=n_threads,
+        n_gpu_layers=n_gpu_layers,
+        logits_all=True,
+    )
     token_ids = model.tokenize(text, add_bos=True)
     return perplexity_from_tokens(model, token_ids, n_ctx=n_ctx, stride=stride)
