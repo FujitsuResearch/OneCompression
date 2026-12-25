@@ -21,7 +21,11 @@ import torch
 import torch.nn as nn
 
 from .__version__ import __version__
-from .calibration import CalibrationConfig, prepare_calibration_dataset, prepare_diffusion_calibration_dataset
+from .calibration import (
+    CalibrationConfig,
+    prepare_calibration_dataset,
+    prepare_diffusion_calibration_dataset,
+)
 from .log import setup_logger
 from .lpcd import LPCDConfig
 from .model_config import ModelConfig
@@ -396,14 +400,9 @@ class Runner:
                 raise ValueError("Diffusion models require at least 3-bit quantization.")
 
             if self.qep:
-                raise ValueError(
-                    "QEP is not supported for diffusion models."
-                )
+                raise ValueError("QEP is not supported for diffusion models.")
             if self.lpcd_config is not None:
-                raise ValueError(
-                    "LPCD is not supported for diffusion models."
-                )
-
+                raise ValueError("LPCD is not supported for diffusion models.")
 
     def _check_jointq_compatibility(self, quantizer):
         """Reject LPCD for JointQ and warn about regularization in the QEP path."""
@@ -441,7 +440,6 @@ class Runner:
                     "unset for JointQ."
                 )
                 break
-
 
     def _exclude_moe_router_if_needed(self):
         """Exclude MoE router and shared-expert-gate layers from quantization.
