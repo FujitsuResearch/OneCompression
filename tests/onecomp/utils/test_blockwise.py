@@ -23,12 +23,15 @@ from onecomp.utils.blockwise import (
     _compute_per_type_attention_masks,
     _create_linear_attention_mask,
     _get_block_layer_type,
+    block_holds_tensors_unmovable_to_meta,
+    blocks_share_submodules_or_tensors,
     expand_kwargs_batch,
     forward_input,
     get_blocks_and_inputs,
     move_kwargs_to_device,
     prepare_block_kwargs,
 )
+from tests.onecomp.fixtures.tiny_llama import LazyOffset
 
 # ---------------------------------------------------------------------------
 # _get_block_layer_type
@@ -515,3 +518,362 @@ def test_forward_input_carries_shared_kv_from_provider_to_consumer_by_batch_slic
     assert torch.equal(consumer.seen_key_batches[2], inps[4:5, :, :3])
     assert torch.equal(consumer.seen_value_batches[2], inps[4:5, :, :3] + 100)
     assert consumer_out.shape == provider_out.shape
+
+
+class _AffineBlock(nn.Module):
+    def __init__(
+        self, out_dtype: torch.dtype | None = None, out_features: int | None = None
+    ) -> None:
+        super().__init__()
+        self.out_dtype = out_dtype
+        self.out_features = out_features
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        out = hidden_states * 2 + 1
+        if self.out_features is not None:
+            out = out[..., : self.out_features]
+        return out if self.out_dtype is None else out.to(self.out_dtype)
+
+
+class _LastBatchChangesBlock(nn.Module):
+    def __init__(self, full_batch_size: int, changed_attribute: str) -> None:
+        super().__init__()
+        self.full_batch_size = full_batch_size
+        self.changed_attribute = changed_attribute
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        out = hidden_states * 2 + 1
+        if hidden_states.shape[0] == self.full_batch_size:
+            return out
+        if self.changed_attribute == "dtype":
+            return out.float() + 1e-4
+        return out[:, :1]
+
+
+_DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    ),
+]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_forward_input_inplace_writes_the_default_output_into_inps(device: str) -> None:
+    """The in-place path returns ``inps`` itself, holding the default path's output."""
+    block_device = torch.device(device)
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float16).reshape(5, 4, 6)
+    expected = forward_input(inps.clone(), _AffineBlock(), {}, batch_size=2, device=block_device)
+
+    out = forward_input(inps, _AffineBlock(), {}, batch_size=2, device=block_device, inplace=True)
+
+    assert out is inps
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_forward_input_inplace_returns_inps_on_the_gpu_when_every_batch_is_written() -> None:
+    """``inps`` on the GPU, overwritten by every batch, comes back on the GPU with the
+    default path's values, which the default path returns on the CPU."""
+    gpu = torch.device("cuda")
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float16, device=gpu).reshape(5, 4, 6)
+    expected = forward_input(inps.clone(), _AffineBlock(), {}, batch_size=2, device=gpu)
+
+    out = forward_input(inps, _AffineBlock(), {}, batch_size=2, device=gpu, inplace=True)
+
+    assert out is inps
+    assert out.device.type == "cuda"
+    assert torch.equal(out.cpu(), expected)
+
+
+@pytest.mark.parametrize(
+    "out_dtype, out_features", [(torch.float32, None), (None, 3)], ids=["dtype", "shape"]
+)
+def test_forward_input_inplace_returns_a_new_tensor_when_the_block_changes_dtype_or_shape(
+    out_dtype: torch.dtype | None, out_features: int | None
+) -> None:
+    """A block that returns float32 or fewer features gets a new tensor; ``inps`` is intact."""
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float16).reshape(5, 4, 6)
+    original = inps.clone()
+    block = _AffineBlock(out_dtype=out_dtype, out_features=out_features)
+    expected = forward_input(original, block, {}, batch_size=2, device=torch.device("cpu"))
+
+    out = forward_input(inps, block, {}, batch_size=2, device=torch.device("cpu"), inplace=True)
+
+    assert out is not inps
+    assert torch.equal(inps, original)
+    assert out.dtype == expected.dtype
+    assert torch.equal(out, expected)
+
+
+class _InputViewBlock(nn.Module):
+    def __init__(self, returns_transposed_view: bool) -> None:
+        super().__init__()
+        self.returns_transposed_view = returns_transposed_view
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states.transpose(1, 2) if self.returns_transposed_view else hidden_states
+
+
+@pytest.mark.parametrize(
+    "returns_transposed_view", [True, False], ids=["transposed_view", "input_itself"]
+)
+def test_forward_input_inplace_returns_a_new_tensor_when_the_output_shares_the_input_memory(
+    returns_transposed_view: bool,
+) -> None:
+    """A block that returns its input or a view of it gets a new tensor; ``inps`` is intact."""
+    cpu = torch.device("cpu")
+    inps = torch.arange(5 * 4 * 4, dtype=torch.float16).reshape(5, 4, 4)
+    original = inps.clone()
+    block = _InputViewBlock(returns_transposed_view)
+    expected = forward_input(original, block, {}, batch_size=2, device=cpu)
+
+    out = forward_input(inps, block, {}, batch_size=2, device=cpu, inplace=True)
+
+    assert out is not inps
+    assert torch.equal(inps, original)
+    assert torch.equal(out, expected)
+
+
+class _SparseOutputBlock(nn.Module):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return (hidden_states * 2 + 1).to_sparse()
+
+
+def test_forward_input_inplace_returns_a_new_tensor_when_the_block_returns_a_sparse_tensor() -> (
+    None
+):
+    """A sparse COO output of the input's dtype and shape gets a new sparse tensor, as by
+    default; ``inps`` is intact."""
+    cpu = torch.device("cpu")
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float32).reshape(5, 4, 6)
+    original = inps.clone()
+    expected = forward_input(original, _SparseOutputBlock(), {}, batch_size=2, device=cpu)
+
+    out = forward_input(inps, _SparseOutputBlock(), {}, batch_size=2, device=cpu, inplace=True)
+
+    assert out.layout == expected.layout == torch.sparse_coo
+    assert torch.equal(inps, original)
+    assert torch.equal(out.to_dense(), expected.to_dense())
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_forward_input_inplace_returns_a_new_tensor_when_inps_samples_share_memory(
+    batch_size: int,
+) -> None:
+    """An expanded ``inps``, whose samples share memory, is not overwritten."""
+    cpu = torch.device("cpu")
+    inps = torch.arange(4 * 6, dtype=torch.float16).reshape(1, 4, 6).expand(5, -1, -1)
+    original = inps.clone()
+    expected = forward_input(original, _AffineBlock(), {}, batch_size=batch_size, device=cpu)
+
+    out = forward_input(inps, _AffineBlock(), {}, batch_size=batch_size, device=cpu, inplace=True)
+
+    assert out is not inps
+    assert torch.equal(inps, original)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    "in_inference_mode", [False, True], ids=["outside_inference_mode", "in_inference_mode"]
+)
+def test_forward_input_inplace_overwrites_an_inference_tensor_only_in_inference_mode(
+    in_inference_mode: bool,
+) -> None:
+    """Inference tensors are overwritten in inference mode; outside it, the default path runs."""
+    cpu = torch.device("cpu")
+    with torch.inference_mode():
+        inps = torch.arange(5 * 4 * 6, dtype=torch.float16).reshape(5, 4, 6)
+        expected = forward_input(inps.clone(), _AffineBlock(), {}, batch_size=2, device=cpu)
+
+    with torch.inference_mode(in_inference_mode):
+        out = forward_input(inps, _AffineBlock(), {}, batch_size=2, device=cpu, inplace=True)
+
+    assert (out is inps) == in_inference_mode
+    assert torch.equal(out, expected)
+
+
+class _RequantizingBlock(nn.Module):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return torch.quantize_per_tensor(hidden_states.dequantize() * 2, 0.5, 3, torch.quint8)
+
+
+def test_forward_input_inplace_returns_a_new_tensor_for_quantized_inps() -> None:
+    """A quint8 ``inps`` whose block returns another scale and zero point is not overwritten,
+    so the outputs keep their own quantization parameters as by default."""
+    cpu = torch.device("cpu")
+    values = torch.arange(5 * 4 * 6, dtype=torch.float32).reshape(5, 4, 6)
+    inps = torch.quantize_per_tensor(values, 1.0, 0, torch.quint8)
+    expected = forward_input(inps.clone(), _RequantizingBlock(), {}, batch_size=2, device=cpu)
+
+    out = forward_input(inps, _RequantizingBlock(), {}, batch_size=2, device=cpu, inplace=True)
+
+    assert out is not inps
+    assert torch.equal(inps.dequantize(), values)
+    assert torch.equal(out.dequantize(), expected.dequantize())
+
+
+def test_forward_input_inplace_returns_a_new_tensor_when_inps_requires_grad() -> None:
+    """An ``inps`` that requires grad is not overwritten, so the output does not require grad,
+    as by default."""
+    cpu = torch.device("cpu")
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float32).reshape(5, 4, 6).requires_grad_()
+    original = inps.detach().clone()
+    expected = forward_input(original, _AffineBlock(), {}, batch_size=2, device=cpu)
+
+    out = forward_input(inps, _AffineBlock(), {}, batch_size=2, device=cpu, inplace=True)
+
+    assert out is not inps
+    assert not out.requires_grad
+    assert torch.equal(inps.detach(), original)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_forward_input_inplace_matches_the_default_when_a_later_batch_changes_dtype(
+    device: str,
+) -> None:
+    """Only the smaller last batch comes back as float32; the result is the default's
+    float32 tensor on the CPU, also when ``inps`` is on the GPU."""
+    block_device = torch.device(device)
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float16, device=block_device).reshape(5, 4, 6)
+    block = _LastBatchChangesBlock(full_batch_size=2, changed_attribute="dtype")
+    expected = forward_input(inps.clone(), block, {}, batch_size=2, device=block_device)
+
+    out = forward_input(inps, block, {}, batch_size=2, device=block_device, inplace=True)
+
+    assert (expected.dtype, expected.device.type) == (torch.float32, "cpu")
+    assert (out.dtype, out.device) == (expected.dtype, expected.device)
+    assert torch.equal(out, expected)
+
+
+def test_forward_input_inplace_raises_like_the_default_when_a_later_batch_changes_shape() -> None:
+    """A last batch of a broadcastable shape raises, as by default, instead of being broadcast."""
+    cpu = torch.device("cpu")
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float16).reshape(5, 4, 6)
+    block = _LastBatchChangesBlock(full_batch_size=2, changed_attribute="shape")
+    with pytest.raises(RuntimeError):
+        forward_input(inps.clone(), block, {}, batch_size=2, device=cpu)
+
+    with pytest.raises(RuntimeError):
+        forward_input(inps, block, {}, batch_size=2, device=cpu, inplace=True)
+
+
+def test_forward_input_inplace_carries_shared_kv_like_the_default() -> None:
+    """Shared key and value states reach the consumer block as on the default path."""
+    cpu = torch.device("cpu")
+    inps = torch.arange(5 * 4 * 6, dtype=torch.float32).reshape(5, 4, 6)
+    default_kwargs = {"shared_kv_states": UserDict()}
+    default_out = forward_input(
+        forward_input(inps.clone(), _SharedKvProviderBlock(), default_kwargs, 2, cpu),
+        _SharedKvConsumerBlock(),
+        default_kwargs,
+        2,
+        cpu,
+    )
+    kwargs = {"shared_kv_states": UserDict()}
+
+    provider_out = forward_input(
+        inps, _SharedKvProviderBlock(), kwargs, batch_size=2, device=cpu, inplace=True
+    )
+    consumer_out = forward_input(
+        provider_out, _SharedKvConsumerBlock(), kwargs, batch_size=2, device=cpu, inplace=True
+    )
+
+    assert consumer_out is inps
+    assert torch.equal(consumer_out, default_out)
+    stored = kwargs["shared_kv_states"]["full_attention"]
+    default_stored = default_kwargs["shared_kv_states"]["full_attention"]
+    assert len(stored) == len(default_stored)
+    for stored_tensor, default_tensor in zip(stored, default_stored):
+        assert torch.equal(stored_tensor, default_tensor)
+
+
+class _BlockWithBuffer(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = nn.Linear(2, 2)
+        self.register_buffer("scale", torch.ones(2))
+
+
+def _make_two_blocks_sharing(shared: str | None) -> nn.ModuleList:
+    blocks = nn.ModuleList([_BlockWithBuffer(), _BlockWithBuffer()])
+    if shared == "submodule":
+        blocks[1].linear = blocks[0].linear
+    elif shared == "submodule_without_tensors":
+        blocks[0].lazy_offset = blocks[1].lazy_offset = LazyOffset()
+    elif shared == "parameter":
+        blocks[1].linear.weight = blocks[0].linear.weight
+    elif shared == "buffer":
+        blocks[1].scale = blocks[0].scale
+    return blocks
+
+
+@pytest.mark.parametrize(
+    "shared", ["submodule", "submodule_without_tensors", "parameter", "buffer"]
+)
+def test_blocks_share_submodules_or_tensors_is_true_when_two_blocks_hold_the_same_object(
+    shared: str,
+) -> None:
+    """A submodule, also one whose buffer is still None, a parameter or a buffer held by two
+    blocks counts as shared."""
+    assert blocks_share_submodules_or_tensors(_make_two_blocks_sharing(shared))
+
+
+def test_blocks_share_submodules_or_tensors_is_false_for_blocks_with_their_own() -> None:
+    """Two blocks of the same class, each with its own submodules and tensors, share nothing."""
+    assert not blocks_share_submodules_or_tensors(_make_two_blocks_sharing(None))
+
+
+_UNMOVABLE_TO_META_TENSOR_FACTORIES = {
+    "quantized": lambda: torch.quantize_per_tensor(torch.ones(2), 0.1, 0, torch.qint8),
+    "named": lambda: torch.ones(2, names=("channel",)),
+    "strided_nested": lambda: torch.nested.nested_tensor([torch.ones(1), torch.ones(2)]),
+    "mkldnn": lambda: torch.ones(2).to_mkldnn(),
+}
+
+
+@pytest.mark.parametrize(
+    "kind, registered_as",
+    [
+        ("quantized", "buffer"),
+        ("quantized", "parameter"),
+        ("named", "parameter"),
+        ("strided_nested", "parameter"),
+        pytest.param(
+            "mkldnn",
+            "buffer",
+            marks=pytest.mark.skipif(
+                not torch.backends.mkldnn.is_available(), reason="PyTorch built without MKLDNN"
+            ),
+        ),
+    ],
+)
+def test_block_holds_tensors_unmovable_to_meta_is_true_for_quantized_named_nested_and_mkldnn(
+    kind: str, registered_as: str
+) -> None:
+    """A qint8 tensor from ``torch.quantize_per_tensor``, registered as a buffer or as a
+    parameter, a parameter with dimension names or a nested one with the strided layout, or
+    an MKLDNN buffer, beside float tensors, makes the block hold tensors that cannot be moved
+    to meta."""
+    block = _BlockWithBuffer()
+    tensor = _UNMOVABLE_TO_META_TENSOR_FACTORIES[kind]()
+    if registered_as == "buffer":
+        block.register_buffer("extra", tensor)
+    else:
+        block.extra = nn.Parameter(tensor, requires_grad=False)
+
+    assert block_holds_tensors_unmovable_to_meta(block)
+
+
+def test_block_holds_tensors_unmovable_to_meta_is_false_for_int8_and_jagged_tensors() -> None:
+    """A ``torch.int8`` buffer and a nested parameter with the jagged layout, beside float
+    tensors, can be moved to meta."""
+    block = _BlockWithBuffer()
+    block.register_buffer("int8_scale", torch.ones(2, dtype=torch.int8))
+    block.jagged_scale = nn.Parameter(
+        torch.nested.nested_tensor([torch.ones(1), torch.ones(2)], layout=torch.jagged),
+        requires_grad=False,
+    )
+
+    assert not block_holds_tensors_unmovable_to_meta(block)

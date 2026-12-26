@@ -1,5 +1,90 @@
 # Change log
 
+## [v1.6.0(WIP)+perf/reduce-quantize-host-memory] 2026-12-23
+
+### Enhancement
+
+- Architecture-aware QEP (`QEPConfig(general=False)`, the default) now computes the
+  logged block MSE batch by batch on `QEPConfig.device` instead of over the whole
+  calibration activations in host memory, which for float16 and bfloat16 models
+  allocated three float32 tensors of `num_calibration_samples × max_length × hidden_size`
+  elements at once. The value is still the mean over all elements; it may differ in the
+  last digits. Quantization results are unchanged.
+- Architecture-aware QEP and LPCD now write block outputs over the block inputs instead
+  of concatenating them into new tensors, and the first block's input is no longer kept
+  to the end, so the calibration activations take two tensors of
+  `num_calibration_samples × max_length × hidden_size` elements instead of up to five
+  at a time while both can be overwritten, besides batch-sized buffers while a block runs
+  on the CPU. If a block returns another dtype or shape than its input, or a tensor that
+  shares memory with the input tensor, its outputs still go to new tensors: while that
+  block runs, its output batches and their concatenation are also held, and their size
+  depends on the shape and dtype of the outputs. Quantization results are unchanged.
+- `onecomp.utils.forward_input` accepts a keyword-only `inplace` argument (default
+  `False`) that writes each batch's output over the input tensor and returns it on its
+  own device. If the input tensor is not a contiguous dense floating-point tensor,
+  requires grad or is an inference tensor outside inference mode, or a batch's output is
+  not dense, differs from its input in dtype or shape or shares the storage of the input
+  tensor, it switches to a new CPU tensor as the default does. Pass `inplace=True`
+  only if no output overlaps the input tensor in memory without sharing its storage,
+  nothing reads a batch of the input through another reference after that batch is
+  written, such as a view that the block keeps or stores as shared key and value states,
+  and running a later batch does not change the output returned for an earlier one, as
+  it does when the block writes every output into one buffer.
+- Architecture-aware QEP and LPCD now release each processed transformer block to the
+  meta device instead of keeping it in host memory until the end of the run. Blocks
+  processed on the GPU used to be copied back into anonymous memory, even when their
+  weights had been memory-mapped from the checkpoint. Blocks not processed yet keep their
+  weights as loaded: memory-mapped views of the checkpoint if the weights load as such
+  and are not rebuilt afterwards (this needs a `ModelConfig.dtype` that matches the dtype
+  stored in the checkpoint), or anonymous memory, as for converted weights and weights
+  rebuilt on or after loading, such as fused, dequantized or split MoE experts. Each
+  released block drops the storage of its weights and buffers without copying it back to
+  the CPU. Models whose transformer blocks share submodules, parameters or buffers still
+  copy processed blocks back to the CPU, and so does each block that holds PyTorch
+  quantized, named or MKLDNN tensors or nested tensors with the strided layout, which
+  cannot be moved to the meta device. Quantization results are unchanged.
+- With architecture-aware QEP and LPCD, processed transformer blocks may be on the meta
+  device when `Quantizer.execute_post_processing()` is called, so post-processing in a
+  custom quantizer cannot rely on reading their weights. The built-in quantizers do not
+  read them.
+- For a model loaded on the CPU, as QEP does, AutoBit's activation-aware assignment (the
+  default of `Runner.auto_run`) now puts the parameters of each transformer block, the
+  final norm and `lm_head` back on their original CPU tensors after collecting
+  activation statistics, also on errors, instead of copying them back, so memory-mapped
+  weights stay memory-mapped. Parameters that are not plain `nn.Parameter` objects, such
+  as tensor subclasses, and tensors that a module's own `_apply` moves are still copied
+  back. It no longer leaves weight gradients of the norm and `lm_head` allocated either.
+  Assignments and quantization results are unchanged.
+
+### Documentation
+
+- Added a "Host memory" section to the QEP page and a pointer to it from the LPCD page.
+
+### Tests
+
+- Added tests that the block MSE is the mean over all elements when the last batch is
+  smaller than the others, and that it leaves float32 inputs on the CPU unchanged.
+- Added tests that compare `forward_input` with `inplace=True` against the default path,
+  including a last batch with another dtype or shape, inputs on the GPU, inference
+  tensors, quantized inputs, inputs that require grad, inputs whose samples share memory
+  and blocks that return their input, a view of it or a sparse tensor, and for every
+  block of small models of the supported architectures on the CPU and on CUDA.
+- Added tests that architecture-aware QEP and LPCD no longer reference the first block's
+  input after the quantized first block's outputs go to a new tensor.
+- Added tests that check architecture-aware QEP and LPCD release each processed block
+  before the next block runs, copy processed blocks back when blocks share a submodule,
+  also one that registers its buffer only in its first forward pass, and copy back only
+  the block that holds a quantized buffer or a named parameter. The MoE RTN-fallback test
+  and the JointQ tests for architecture-aware QEP now check the applied weights in the
+  block's last forward pass before the block is released.
+- Added tests that check AutoBit's activation statistics keep the original CPU
+  parameters and leave no gradients, with tied and untied `lm_head`, and copy back a
+  jagged parameter and tensors that a module's own `_apply` moves, also of a module
+  added in the forward pass, while the other parameters and a tied `lm_head` stay as
+  they were. The helper that puts them back is also tested with errors, gradients under
+  the `torch.__future__` conversion flags, buffers that the forward pass changes, an
+  `lm_head` that holds the final norm, and registration hooks.
+
 ## [Unreleased]
 
 ### Quantization and Calibration

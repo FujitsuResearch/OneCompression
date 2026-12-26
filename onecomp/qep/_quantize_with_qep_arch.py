@@ -20,7 +20,6 @@ from logging import getLogger
 from typing import Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from onecomp.calibration import CalibrationConfig, prepare_calibration_dataset
@@ -32,6 +31,8 @@ from onecomp.quantizer.gptq._gptq import GPTQ, GPTQResult
 from onecomp.quantizer.rtn.rtn_impl import run_rtn
 from onecomp.utils.blockwise import (
     _PER_LAYER_INPUTS_KEY,
+    block_holds_tensors_unmovable_to_meta,
+    blocks_share_submodules_or_tensors,
     expand_kwargs_batch,
     forward_input,
     get_blocks_and_inputs,
@@ -276,6 +277,38 @@ def _compute_per_module_hessians(
     }
 
 
+@torch.no_grad()
+def _compute_block_mse(
+    inps_q: torch.Tensor,
+    inps_f: torch.Tensor,
+    batch_size: int,
+    device: torch.device | str,
+) -> float:
+    """Return the mean squared error between quantized and full-precision block outputs.
+
+    Args:
+        inps_q (torch.Tensor): Outputs of the quantized block.
+        inps_f (torch.Tensor): Outputs of the full-precision block, same shape as ``inps_q``.
+        batch_size (int): Number of samples moved to ``device`` at a time.
+        device (torch.device | str): Device to compute on.
+
+    Returns:
+        float: The mean over all elements of the squared difference.
+    """
+    # Batch by batch on device: for 16-bit activations, F.mse_loss over the whole CPU tensors
+    # would allocate fp32 copies of both and their difference, about six times one of them.
+    # Not F.mse_loss per batch either: on CUDA it allocates two fp32 buffers of the batch's
+    # size besides its inputs, while squaring a new difference in place needs one.
+    # The subtraction stays out of place because .float() returns fp32 inputs as they are.
+    squared_error_sum = 0.0
+    for batch_q, batch_f in zip(inps_q.split(batch_size), inps_f.split(batch_size)):
+        diff = batch_q.to(device).float() - batch_f.to(device).float()
+        squared_error_sum += diff.square_().sum().item()
+        # Rebinding diff would free it only after the next batch's tensors are allocated.
+        del diff
+    return squared_error_sum / inps_q.numel()
+
+
 def _resolve_gptq_for_rtn_fallback(quantizer: Quantizer, module: nn.Module) -> Optional[GPTQ]:
     """Return the GPTQ instance to use for the no-tokens RTN fallback, if any.
 
@@ -332,7 +365,7 @@ def run_quantize_with_qep_arch(
     calibration_config: CalibrationConfig,
     *,
     report_progress: bool = True,
-):
+) -> None:
     """Run architecture-aware quantization with QEP.
 
     Exploits model structure to avoid redundant forward passes.
@@ -340,6 +373,13 @@ def run_quantize_with_qep_arch(
     same attention block share the same input activations, so the
     activation capture can be performed once per block instead of once
     per layer.
+
+    Processed transformer blocks of the loaded model are released to the meta
+    device, except that every processed block is copied back to the CPU if blocks
+    share submodules, parameters or buffers, and so is each block that holds PyTorch
+    quantized, named or MKLDNN tensors or nested tensors with the strided layout, which
+    cannot be moved to the meta device. A caller that holds the model finds the released
+    blocks on the meta device after this call.
 
     Args:
         model_config (ModelConfig): Model configuration for loading the model
@@ -371,11 +411,21 @@ def run_quantize_with_qep_arch(
     quantizer.setup(model)
 
     # 1. Prepare transformer blocks and their inputs
-    blocks, inps, kwargs = get_blocks_and_inputs(model, model_inputs, batch_size)
+    blocks, inps_q, kwargs = get_blocks_and_inputs(model, model_inputs, batch_size)
 
-    inps_q = inps
-    inps_f = inps.clone()
+    inps_f = inps_q.clone()
     kwargs = move_kwargs_to_device(kwargs, device)
+
+    # Copy processed blocks back instead when blocks share a submodule or tensors: a shared
+    # submodule moved to meta with its first block would leave the later blocks without its
+    # data, also one that registers its tensors only in its forward pass, and so would a shared
+    # parameter under torch.__future__.set_swap_module_params_on_conversion(True).
+    should_release_processed_blocks = not blocks_share_submodules_or_tensors(blocks)
+    if not should_release_processed_blocks:
+        logger.info(
+            "Transformer blocks share submodules, parameters or buffers, so processed blocks "
+            "are copied back to the CPU instead of being released to the meta device."
+        )
 
     logger.info("Quantizing the model using %s", quantizer.name)
 
@@ -631,15 +681,20 @@ def run_quantize_with_qep_arch(
                     progress.step_complete(name)
 
         # forward input to the next block
-        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device)
-        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
+        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device, inplace=True)
+        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device, inplace=True)
 
-        # Compute MSE between quantized and full-precision block outputs
-        mse = F.mse_loss(inps_q.float(), inps_f.float()).item()
+        mse = _compute_block_mse(inps_q, inps_f, batch_size, device)
         logger.info("Block %d MSE: %.6e", block_idx + 1, mse)
 
-        # free memory
-        block_q.cpu()
+        # Check the tensors before moving to meta instead of catching the error: when
+        # .to("meta") fails on one, part of the block may already be on meta.
+        if should_release_processed_blocks and not block_holds_tensors_unmovable_to_meta(block_q):
+            # Release rather than block_q.cpu(): host copies of the processed blocks would
+            # pile up in host memory until the end of the run.
+            block_q.to("meta")
+        else:
+            block_q.cpu()
         empty_cache(device)
 
     quantizer.execute_post_processing()

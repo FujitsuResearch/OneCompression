@@ -572,8 +572,13 @@ class Quantizer(metaclass=ABCMeta):
                 f"but found {len(self.module_to_name)}"
             )
 
-    def execute_post_processing(self):
-        """Execute the post processing"""
+    def execute_post_processing(self) -> None:
+        """Execute the post processing
+
+        With architecture-aware QEP and LPCD, the processed transformer blocks may
+        already be on the meta device when this is called, so reading the weights of
+        the modules in ``module_to_name`` is not guaranteed to work here.
+        """
 
         # Clear
         self.module_to_name = {}

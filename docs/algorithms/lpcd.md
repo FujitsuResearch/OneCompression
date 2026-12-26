@@ -115,6 +115,10 @@ You can use LPCD without QEP, but the common setup in OneComp is `GPTQ + QEP + L
     (`QEPConfig(general=False)`, which is also the default). The current LPCD
     implementation does not support `QEPConfig(general=True)`.
 
+LPCD processes the model one transformer block at a time in the same way as
+architecture-aware QEP and needs about the same host memory; see
+[Host memory](qep.md#host-memory) in the QEP page.
+
 ## Parameters
 
 | Parameter | Type | Description | Default |

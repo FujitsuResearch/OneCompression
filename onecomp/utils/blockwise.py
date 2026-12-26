@@ -285,6 +285,55 @@ def get_blocks_and_inputs(
     return (blocks, inps, kwargs)
 
 
+def blocks_share_submodules_or_tensors(blocks: nn.ModuleList) -> bool:
+    """Return whether a submodule, parameter or buffer is registered in more than one block.
+
+    Args:
+        blocks (nn.ModuleList): Transformer blocks.
+
+    Returns:
+        bool: True if the same submodule, parameter or buffer object belongs to two or more
+        blocks. A shared submodule counts even while it holds no tensors, such as one that
+        registers its buffers only in its first forward pass.
+    """
+    seen_ids: set[int] = set()
+    for block in blocks:
+        block_ids = {
+            id(module_or_tensor)
+            for module_or_tensor in (*block.modules(), *block.parameters(), *block.buffers())
+        }
+        if not seen_ids.isdisjoint(block_ids):
+            return True
+        seen_ids |= block_ids
+    return False
+
+
+def block_holds_tensors_unmovable_to_meta(block: nn.Module) -> bool:
+    """Return whether a parameter or buffer of the block cannot be moved to the meta device.
+
+    PyTorch 2.11 cannot move PyTorch quantized, named or MKLDNN tensors or nested tensors
+    with the strided layout to the meta device: it has no QuantizedMeta kernel for
+    ``aten::empty_quantized``, supports named tensors only on real devices, does not
+    support the MKLDNN layout on the meta device, and has no NestedTensorMeta kernel for
+    ``aten::_to_copy``. Nested tensors with the jagged layout can be moved.
+
+    Args:
+        block (nn.Module): Transformer block.
+
+    Returns:
+        bool: True if a parameter or buffer is quantized (``is_quantized``, for example one
+        made with ``torch.quantize_per_tensor``), has dimension names (``has_names()``), is
+        an MKLDNN tensor (``is_mkldnn``) or is a nested tensor with the strided layout.
+    """
+    return any(
+        tensor.is_quantized
+        or tensor.has_names()
+        or tensor.is_mkldnn
+        or (tensor.is_nested and tensor.layout == torch.strided)
+        for tensor in (*block.parameters(), *block.buffers())
+    )
+
+
 def _create_linear_attention_mask(
     config,
     inputs_embeds,
@@ -505,6 +554,8 @@ def forward_input(
     kwargs: dict[str, torch.Tensor],
     batch_size: int,
     device: torch.device,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Forward the input through the block
 
@@ -514,9 +565,24 @@ def forward_input(
         kwargs (dict[str, torch.Tensor]): other keyword arguments for the block forward
         batch_size (int): Batch size for forwarding
         device (torch.device): Device to move the input
+        inplace (bool): If True, write each batch's output over that batch of ``inps``
+            and return ``inps`` instead of allocating a new tensor. The outputs go to a
+            new CPU tensor as with False if ``inps`` is not a contiguous dense
+            floating-point tensor, requires grad or is an inference tensor outside
+            inference mode, and from the first batch whose output is not dense, differs
+            from its input in dtype or shape or shares the storage of ``inps``. ``inps``
+            is overwritten in part or in full, so do not use it after the call. Pass True
+            only if no output overlaps ``inps`` in memory without sharing its storage (as
+            tensors that ``torch.frombuffer`` makes over one buffer can), nothing reads a
+            batch of ``inps`` through another reference after that batch is written, such
+            as a view the block keeps or stores as shared key and value states, and
+            running a later batch does not change the output returned for an earlier one,
+            as it does when the block writes every output into one buffer; otherwise the
+            result can differ from False.
 
     Returns:
-        torch.Tensor: The output of the block
+        torch.Tensor: The output of the block, on the CPU. With ``inplace=True``, ``inps``
+            itself on its own device if every batch was written over it.
     """
     pli = kwargs.get(_PER_LAYER_INPUTS_KEY)
     next_inps = []
@@ -524,13 +590,41 @@ def forward_input(
     shared_kv_chunks = {}
     self_attn = getattr(block, "self_attn", None)
     stores_shared_kv = getattr(self_attn, "store_full_length_kv", False)
+    # Only a contiguous inps is overwritten: in an expanded view, for example, samples share
+    # memory, so writing one batch's output would change the input of a later batch. Nor is
+    # an inference tensor outside inference mode, where torch refuses in-place updates of it,
+    # a quantized one, as copy_ into a batch view does not update the scale and zero point
+    # of inps itself, or one that requires grad, which the default path would not return.
+    inplace = (
+        inplace
+        and inps.layout == torch.strided
+        and inps.is_floating_point()
+        and not inps.requires_grad
+        and inps.is_contiguous()
+        and (torch.is_inference_mode_enabled() or not inps.is_inference())
+    )
     for inp in inps.split(batch_size):
         bs = inp.shape[0]
         batch_kwargs = expand_kwargs_batch(kwargs, bs)
         batch_kwargs = prepare_block_kwargs(batch_kwargs, block, pli, offset, bs, device)
         out = block(inp.to(device), **batch_kwargs)
         out = out[0] if isinstance(out, tuple) else out
-        next_inps.append(out.cpu())
+        # copy_ would cast or broadcast silently, changing the next block's input, and fails
+        # on an output that partly overlaps its input, so switch to a new tensor instead,
+        # starting from the outputs already written. A sparse output has no storage to compare.
+        if inplace and (
+            out.layout != torch.strided
+            or out.dtype != inps.dtype
+            or out.shape != inp.shape
+            or out.untyped_storage().data_ptr() == inps.untyped_storage().data_ptr()
+        ):
+            inplace = False
+            if offset:
+                next_inps.append(inps[:offset].cpu())
+        if inplace:
+            inp.copy_(out)
+        else:
+            next_inps.append(out.cpu())
         if stores_shared_kv:
             for key, value in batch_kwargs[_SHARED_KV_STATES_KEY].items():
                 shared_kv_chunks.setdefault(key, []).append(
@@ -552,7 +646,7 @@ def forward_input(
                 )
             else:
                 shared_kv_states[key] = torch.cat(chunks, dim=0)
-    return torch.cat(next_inps)
+    return inps if inplace else torch.cat(next_inps)
 
 
 def backward_input(

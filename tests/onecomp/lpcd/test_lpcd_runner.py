@@ -24,8 +24,16 @@ import pytest
 import torch
 
 from onecomp import CalibrationConfig, LPCDConfig, ModelConfig, Runner, setup_logger
+from onecomp.lpcd._lpcd_runner import run_quantize_with_lpcd
 from onecomp.qep import QEPConfig
 from onecomp.quantizer.gptq import GPTQ
+from tests.onecomp.fixtures.tiny_llama import (
+    make_fake_model_config,
+    make_random_calibration_inputs,
+    make_tiny_llama,
+    record_first_block_on_meta_when_second_block_runs,
+    share_lazy_offset,
+)
 
 MODEL_ID = "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T"
 
@@ -233,3 +241,131 @@ class TestLPCDBehavior:
                 f"{name}: pre-attention projection diverges from baseline "
                 f"(rel_err={rel_err:.2e})"
             )
+
+
+def test_processed_blocks_are_released_to_meta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On CUDA, LPCD moves the first block to meta before the second block first runs, and
+    leaves every transformer block on meta, and keeps the embeddings on the CPU."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    first_block_on_meta = record_first_block_on_meta_when_second_block_runs(layers)
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    assert first_block_on_meta == [True]
+    assert all(t.is_meta for t in [*layers.parameters(), *layers.buffers()])
+    assert model.model.embed_tokens.weight.device.type == "cpu"
+
+
+def test_processed_blocks_are_copied_back_when_blocks_share_a_submodule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a shared ``self_attn``, LPCD copies the processed blocks back to the CPU."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    layers[1].self_attn = layers[0].self_attn
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    assert all(t.device.type == "cpu" for t in [*layers.parameters(), *layers.buffers()])
+
+
+def test_processed_blocks_are_copied_back_when_a_shared_submodule_registers_a_buffer_in_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a submodule shared by the blocks that holds no tensors until its first forward
+    pass, LPCD copies the processed blocks and that submodule's buffer back to the CPU."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    lazy_offset = share_lazy_offset(layers)
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    assert lazy_offset.offset.device.type == "cpu"
+    assert all(t.device.type == "cpu" for t in [*layers.parameters(), *layers.buffers()])
+
+
+def test_only_the_block_with_a_quantized_buffer_is_copied_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On CUDA, LPCD copies the first block, which holds a qint8 buffer, back to the CPU and
+    still releases the second block."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    layers[0].register_buffer(
+        "qscale", torch.quantize_per_tensor(torch.ones(2), 0.1, 0, torch.qint8)
+    )
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    assert all(t.device.type == "cpu" for t in [*layers[0].parameters(), *layers[0].buffers()])
+    assert layers[0].qscale.is_quantized
+    assert all(t.is_meta for t in [*layers[1].parameters(), *layers[1].buffers()])
+
+
+def test_only_the_block_with_a_named_parameter_is_copied_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On CUDA, LPCD copies the first block, which holds a parameter with dimension names,
+    back to the CPU and still releases the second block."""
+    torch.manual_seed(0)
+    model = make_tiny_llama()
+    layers = model.model.layers
+    layers[0].named_scale = torch.nn.Parameter(
+        torch.ones(2, names=("channel",)), requires_grad=False
+    )
+    monkeypatch.setattr(
+        "onecomp.lpcd._lpcd_runner.prepare_calibration_dataset", make_random_calibration_inputs
+    )
+
+    run_quantize_with_lpcd(
+        model_config=make_fake_model_config(model),
+        quantizer=GPTQ(wbits=4, groupsize=-1),
+        qep_config=None,
+        lpcd_config=LPCDConfig(device="cuda"),
+        calibration_config=None,
+    )
+
+    assert all(t.device.type == "cpu" for t in [*layers[0].parameters(), *layers[0].buffers()])
+    assert layers[0].named_scale.names == ("channel",)
+    assert all(t.is_meta for t in [*layers[1].parameters(), *layers[1].buffers()])

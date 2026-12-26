@@ -49,6 +49,44 @@ OneComp provides two QEP implementations, controlled by the `QEPConfig.general` 
 - Processes one transformer block at a time to minimize GPU memory usage
 - **Recommended** for Llama-like architectures
 
+#### Host memory
+
+The architecture-aware implementation loads the model on the CPU and moves one
+transformer block at a time to `QEPConfig.device`. Host memory holds:
+
+- **The model weights, except those of the processed blocks**, which are released to the
+  meta device block by block, freeing their anonymous memory. Weights that load as
+  memory-mapped views of the safetensors files use no anonymous memory. This needs each
+  weight to load, as set by `ModelConfig.dtype`, in the dtype stored in the checkpoint and
+  not to be rebuilt: converted weights, MoE expert weights fused on load or dequantized
+  from MXFP4, and GPT-OSS expert weights, which are copied when they are split into
+  per-expert layers before quantization, use anonymous memory.
+- **Two activation tensors**, one for the quantized blocks and one for the full-precision
+  reference, each with the shape and dtype of the block inputs it holds: normally
+  `num_calibration_samples × max_length × hidden_size` elements in the model dtype, for
+  example 8 GiB each for 512 samples of 2048 tokens with a hidden size of 4096 in float16
+  or bfloat16. A block that returns another dtype or shape than its input, or a tensor
+  that shares memory with the activation tensor, also needs its output batches and their
+  concatenation while it runs.
+- **The quantization results.**
+
+If any transformer blocks share submodules, parameters or buffers, every processed block
+stays in host memory instead of being released, and so does each block that holds
+PyTorch quantized, named or MKLDNN tensors or nested tensors with the strided layout,
+which cannot be moved to the meta device. When `QEPConfig.device` is a GPU, these blocks
+are copied back from it into anonymous memory.
+
+Models that pass extra per-sample inputs to the blocks need more memory, on the host and
+on `QEPConfig.device`. For Gemma 4 E2B and E4B, the per-layer inputs are
+`num_hidden_layers × hidden_size_per_layer_input / hidden_size` times as large as one
+activation tensor, and the shared key and value states
+`2 × num_key_value_heads × (head_dim + global_head_dim) / hidden_size` times.
+
+With `AutoBitQuantizer`'s activation-aware assignment, the activation statistics are
+collected first, before the two activation tensors are allocated. Meanwhile host memory
+holds `num_hidden_layers + 1` tensors of the size above (the input of every block and the
+output of the last one), sized by `AutoBitQuantizer.calibration_config`.
+
 ### Generic (`general=True`)
 
 - Architecture-independent implementation

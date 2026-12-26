@@ -23,7 +23,13 @@ from onecomp.qep import QEPConfig
 from onecomp.quantizer._quantizer import Quantizer
 
 from ..qep._quantize_with_qep_arch import compute_hessian_and_crossterm, make_grouped_module
-from ..utils.blockwise import forward_input, get_blocks_and_inputs, move_kwargs_to_device
+from ..utils.blockwise import (
+    block_holds_tensors_unmovable_to_meta,
+    blocks_share_submodules_or_tensors,
+    forward_input,
+    get_blocks_and_inputs,
+    move_kwargs_to_device,
+)
 from ._metric import make_lpcd_metrics
 from ._refiner import compute_mse, refiner
 
@@ -37,8 +43,15 @@ def run_quantize_with_lpcd(
     qep_config: QEPConfig | None,
     lpcd_config: LPCDConfig,
     calibration_config: CalibrationConfig,
-):
+) -> None:
     """Run quantization with LPCD.
+
+    Processed transformer blocks of the loaded model are released to the meta
+    device, except that every processed block is copied back to the CPU if blocks
+    share submodules, parameters or buffers, and so is each block that holds PyTorch
+    quantized, named or MKLDNN tensors or nested tensors with the strided layout, which
+    cannot be moved to the meta device. A caller that holds the model finds the released
+    blocks on the meta device after this call.
 
     Args:
         model_config (ModelConfig): Model configuration
@@ -73,11 +86,21 @@ def run_quantize_with_lpcd(
     quantizer.setup(model)
 
     # 1. Prepare transformer blocks and their inputs
-    blocks, inps, kwargs = get_blocks_and_inputs(model, model_inputs, batch_size)
+    blocks, inps_q, kwargs = get_blocks_and_inputs(model, model_inputs, batch_size)
 
-    inps_q = inps
-    inps_f = inps.clone()
+    inps_f = inps_q.clone()
     kwargs = move_kwargs_to_device(kwargs, device)
+
+    # Copy processed blocks back instead when blocks share a submodule or tensors: a shared
+    # submodule moved to meta with its first block would leave the later blocks without its
+    # data, also one that registers its tensors only in its forward pass, and so would a shared
+    # parameter under torch.__future__.set_swap_module_params_on_conversion(True).
+    should_release_processed_blocks = not blocks_share_submodules_or_tensors(blocks)
+    if not should_release_processed_blocks:
+        logger.info(
+            "Transformer blocks share submodules, parameters or buffers, so processed blocks "
+            "are copied back to the CPU instead of being released to the meta device."
+        )
 
     logger.info("Quantizing the model using %s", quantizer.name)
 
@@ -209,15 +232,21 @@ def run_quantize_with_lpcd(
                     )
 
         # forward input to the next block
-        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device)
-        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device)
+        inps_q = forward_input(inps_q, block_q, kwargs, batch_size, device, inplace=True)
+        inps_f = forward_input(inps_f, block_f, kwargs, batch_size, device, inplace=True)
 
         # DEBUG:Compute MSE between quantized and full-precision outputs
         mse = compute_mse(block_q, block_f, inps_q, inps_f, batch_size, device, kwargs)
         logger.info(f"[INFO] Layer {block_idx + 1} MSE: {mse:.6e}")
 
-        # free memory
-        block_q.cpu()
+        # Check the tensors before moving to meta instead of catching the error: when
+        # .to("meta") fails on one, part of the block may already be on meta.
+        if should_release_processed_blocks and not block_holds_tensors_unmovable_to_meta(block_q):
+            # Release rather than block_q.cpu(): host copies of the processed blocks would
+            # pile up in host memory until the end of the run.
+            block_q.to("meta")
+        else:
+            block_q.cpu()
         torch.cuda.empty_cache()
 
     quantizer.execute_post_processing()
